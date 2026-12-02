@@ -35,6 +35,8 @@ unsigned int sceUserMainThreadStackSize = 8 * 1024 * 1024;
 
 extern void resolve_imports(so_module *mod);
 extern void sl_register_module(so_module *m);
+extern void sl_video_patch(so_module *m);
+extern int sl_video_args(int argc, char **argv);
 extern void jni_init(void);
 extern void SDL_SetMainReady(void);
 extern void SDL_SetLogOutputFunction(void (*cb)(void *, int, int, const char *), void *ud);
@@ -114,6 +116,7 @@ int main(void) {
     uintptr_t addr = LOAD_BASE;
     for (int i = 0; i < 4; i++) addr = load_one(&mods[i], mod_files[i], addr);
     load_one(&so_mod, "libmain.so", addr);
+    sl_video_patch(&so_mod);
 
     /* C++ runtime first, then the client (dependency order). */
     for (int i = 0; i < 4; i++) so_initialize(&mods[i]);
@@ -127,6 +130,7 @@ int main(void) {
 
     char *argv[32];
     int argc = load_args(argv, 32);
+    argc = sl_video_args(argc, argv); /* --sl-video-*; --sl-video-test runs the decoder self-test */
     for (int i = 0; i < argc; i++) sl_logf("[sl] argv[%d] = %s\n", i, argv[i]);
 
     SDL_SetMainReady();
