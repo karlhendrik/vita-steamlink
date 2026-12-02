@@ -95,6 +95,11 @@ static int set_nonblock(int fd, int on) {
 int sl_socket(int domain, int type, int protocol) {
     int nb = type & L_SOCK_NONBLOCK;
     type &= ~(L_SOCK_NONBLOCK | L_SOCK_CLOEXEC);
+    if (domain == L_AF_INET6) { /* no IPv6 on the Vita: make callers fall back to IPv4 */
+        l_debug("socket(AF_INET6) -> refused");
+        errno = EAFNOSUPPORT;
+        return -1;
+    }
     int fd = socket(af_l2v(domain), type, protocol);
     l_debug("socket(%d,%d,%d) -> %d", domain, type, protocol, fd);
     if (fd >= 0 && nb) set_nonblock(fd, 1);
@@ -136,7 +141,9 @@ int sl_accept(int fd, void *addr, socklen_t *len) {
 }
 ssize_t sl_sendto(int fd, const void *buf, size_t n, int flags, const void *addr, socklen_t len) {
     struct sockaddr_storage s;
-    return sendto(fd, buf, n, msg_l2v(flags), addr ? sa_l2v(addr, len, &s) : NULL, len);
+    ssize_t r = sendto(fd, buf, n, msg_l2v(flags), addr ? sa_l2v(addr, len, &s) : NULL, len);
+    if (r < 0) l_debug("sendto(%d, %u bytes) failed: errno %d", fd, (unsigned)n, errno);
+    return r;
 }
 ssize_t sl_send(int fd, const void *buf, size_t n, int flags) {
     return send(fd, buf, n, msg_l2v(flags));

@@ -28,7 +28,10 @@
 /* ---- fortify (_chk) variants: just call the plain function ---- */
 void *sl___memcpy_chk(void *d, const void *s, size_t n, size_t dl) { return memcpy(d, s, n); }
 void *sl___memset_chk(void *d, int c, size_t n, size_t dl) { return memset(d, c, n); }
-ssize_t sl___read_chk(int fd, void *b, size_t n, size_t bl) { return read(fd, b, n); }
+ssize_t sl_read(int fd, void *buf, size_t n);
+ssize_t sl___read_chk(int fd, void *b, size_t n, size_t bl) { return sl_read(fd, b, n); }
+int sl_getentropy(void *buf, size_t n);
+int sl_gettid(void);
 char *sl___strchr_chk(const char *s, int c, size_t l) { return strchr(s, c); }
 char *sl___strcpy_chk(char *d, const char *s, size_t dl) { return strcpy(d, s); }
 size_t sl___strlen_chk(const char *s, size_t l) { return strlen(s); }
@@ -118,6 +121,11 @@ unsigned long long sl_strtoull_l(const char *s, char **e, int b, void *l) { retu
 size_t sl___ctype_get_mb_cur_max(void) { return 1; }
 
 /* ---- C++ runtime support ---- */
+/* newlib's __cxa_atexit has a fixed 32-slot table; libmain registers hundreds
+ * of static destructors, so later calls fail and OpenSSL's init (atexit check)
+ * fails with them. The app exits via sceKernelExitProcess, so just accept. */
+int sl___cxa_atexit(void (*f)(void *), void *arg, void *dso) { return 0; }
+int sl___aeabi_atexit(void *arg, void (*f)(void *), void *dso) { return 0; }
 int sl___cxa_thread_atexit_impl(void (*dtor)(void *), void *obj, void *dso) {
     return 0; /* thread_local destructors: leaked (threads here live for the app's lifetime) */
 }
@@ -248,4 +256,52 @@ int sl_mkdir(const char *path, int mode) {
     int r = mkdir(path, mode);
     if (r < 0) l_debug("mkdir(%s) failed: errno %d", path, errno);
     return r;
+}
+
+/* ---- /dev/urandom + getrandom: real entropy for OpenSSL / CCrypto ----
+ * The template mapped /dev/urandom to a fixed 1 KB file in app0:, which makes
+ * every key and nonce predictable and lets OpenSSL's RAND fail (RSA-OAEP in the
+ * pairing request did). Serve a virtual device backed by the Vita's RNG. */
+#include <stdarg.h>
+#include <sys/stat.h>
+#define SL_URANDOM_FD 0x7d00dead
+extern int open_soloader(const char *path, int oflag, ...);
+extern int close_soloader(int fd);
+static int is_random_dev(const char *p) {
+    return p && (!strcmp(p, "/dev/urandom") || !strcmp(p, "/dev/random"));
+}
+int sl_open(const char *path, int flags, ...) {
+    va_list ap; va_start(ap, flags);
+    int mode = va_arg(ap, int);
+    va_end(ap);
+    if (is_random_dev(path)) return SL_URANDOM_FD;
+    return open_soloader(path, flags, mode);
+}
+int sl___open_2(const char *path, int flags) {
+    if (is_random_dev(path)) return SL_URANDOM_FD;
+    return open_soloader(path, flags);
+}
+ssize_t sl_read(int fd, void *buf, size_t n) {
+    if (fd == SL_URANDOM_FD) return sl_getentropy(buf, n) == 0 ? (ssize_t)n : -1;
+    return read(fd, buf, n);
+}
+int sl_fstat(int fd, void *st) {
+    if (fd == SL_URANDOM_FD) {
+        memset(st, 0, 104); /* bionic arm32 struct stat64 */
+        *(uint32_t *)((char *)st + 16) = 0020666; /* st_mode: S_IFCHR */
+        return 0;
+    }
+    return fstat_soloader(fd, (void *)st);
+}
+int sl_is_urandom_fd(int fd) { return fd == SL_URANDOM_FD; }
+long sl_syscall(long nr, long a, long b, long c, long d, long e) {
+    switch (nr) {
+    case 384: /* getrandom(buf, len, flags) */
+        return sl_getentropy((void *)a, (size_t)b) == 0 ? b : -1;
+    case 224: /* gettid */
+        return sl_gettid();
+    }
+    l_warn("syscall(%ld) not implemented", nr);
+    errno = ENOSYS;
+    return -1;
 }

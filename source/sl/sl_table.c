@@ -35,6 +35,7 @@
   D("__strchr_chk", sl___strchr_chk) D("__strcpy_chk", sl___strcpy_chk) D("__strlen_chk", sl___strlen_chk) \
   D("__strncpy_chk2", sl___strncpy_chk2) D("__vsnprintf_chk", sl___vsnprintf_chk) D("__vsprintf_chk", sl___vsprintf_chk) \
   D("_exit", sl__exit) D("exit", sl_exit) D("mkdir", sl_mkdir) D("abort", sl_abort) D("gettid", sl_gettid) D("getentropy", sl_getentropy) \
+  D("open", sl_open) D("__open_2", sl___open_2) D("read", sl_read) D("fstat", sl_fstat) D("syscall", sl_syscall) \
   D("android_set_abort_message", sl_android_set_abort_message) D("syslog", sl_syslog) D("uname", sl_uname) \
   D("openat", sl_openat) D("unlinkat", sl_unlinkat) D("stat64", sl_stat64) D("isatty", sl_isatty) \
   D("pathconf", sl_pathconf) D("statvfs", sl_statvfs) D("getpwuid_r", sl_getpwuid_r) \
@@ -46,6 +47,7 @@
   D("wcscoll_l", sl_wcscoll_l) D("wcsxfrm_l", sl_wcsxfrm_l) D("strftime_l", sl_strftime_l) \
   D("strtold_l", sl_strtold_l) D("wcstold", sl_wcstold) D("strtoll_l", sl_strtoll_l) \
   D("strtoull_l", sl_strtoull_l) D("__ctype_get_mb_cur_max", sl___ctype_get_mb_cur_max) \
+  D("__cxa_atexit", sl___cxa_atexit) D("__aeabi_atexit", sl___aeabi_atexit) \
   D("__cxa_thread_atexit_impl", sl___cxa_thread_atexit_impl) D("posix_memalign", sl_posix_memalign) \
   D("pthread_rwlock_init", sl_pthread_rwlock_init) D("pthread_rwlock_destroy", sl_pthread_rwlock_destroy) \
   D("pthread_rwlock_rdlock", sl_pthread_rwlock_rdlock) D("pthread_rwlock_wrlock", sl_pthread_rwlock_wrlock) \
@@ -161,8 +163,10 @@ uintptr_t sl_find_exidx(uintptr_t pc, int *pcount) {
 extern int sl_epoll_is(int fd);
 extern void sl_epoll_close(int fd);
 extern int close_soloader(int fd);
+extern int sl_is_urandom_fd(int fd);
 int sl_close(int fd) {
     if (sl_epoll_is(fd)) { sl_epoll_close(fd); return 0; }
+    if (sl_is_urandom_fd(fd)) return 0;
     return close_soloader(fd);
 }
 

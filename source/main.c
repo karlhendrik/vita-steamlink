@@ -40,6 +40,7 @@ extern void SDL_SetMainReady(void);
 extern void SDL_SetLogOutputFunction(void (*cb)(void *, int, int, const char *), void *ud);
 extern void SDL_SetLogPriorities(int priority);
 extern void sl_sdl_log_cb(void *ud, int category, int priority, const char *msg);
+extern int sl_pair_and_request(char **argv, int argc, int max);
 
 /* so_mod is referenced by the template's helpers; it is libmain. */
 so_module so_mod;
@@ -127,11 +128,22 @@ int main(void) {
 
     char *argv[32];
     int argc = load_args(argv, 32);
-    for (int i = 0; i < argc; i++) sl_logf("[sl] argv[%d] = %s\n", i, argv[i]);
 
     SDL_SetMainReady();
     SDL_SetLogOutputFunction(sl_sdl_log_cb, NULL);
     SDL_SetLogPriorities(1 /* SDL_LOG_PRIORITY_VERBOSE */);
+
+    /* SDL_main is only the player: without --transport it fails at once. Unless the
+       user gave a full session by hand, discover/pair/request it first. */
+    int manual = 0;
+    for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--transport")) manual = 1;
+    if (!manual) {
+        int n = sl_pair_and_request(argv, argc, 32);
+        if (n < 0) { sl_logf("[sl] no streaming session; exiting\n"); sceKernelExitProcess(0); }
+        argc = n;
+    }
+    for (int i = 0; i < argc; i++)
+        sl_logf("[sl] argv[%d] = %s\n", i, argv[i]);
     int r = SDL_main(argc, argv);
     sl_logf("[sl] SDL_main returned %d\n", r);
     sceKernelExitProcess(0);

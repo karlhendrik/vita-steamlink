@@ -215,6 +215,7 @@ int pthread_mutex_destroy_soloader(pthread_mutex_t_bionic *mutex)
 {
     if (!mutex) return 0;
     forgetObject(mutex);
+    if (!mutex->real_ptr) return 0; /* static initializer, never locked: nothing to free */
     int ret = pthread_mutex_destroy(mutex->real_ptr);
     if (mutex->real_ptr) free(mutex->real_ptr);
     mutex->real_ptr = 0x0;
@@ -271,6 +272,7 @@ int pthread_cond_destroy_soloader(pthread_cond_t_bionic *cond)
 {
     if (!cond) return 0;
     forgetObject(cond);
+    if (!cond->real_ptr) return 0;
     int ret = pthread_cond_destroy(cond->real_ptr);
     if (cond->real_ptr) free(cond->real_ptr);
     cond->real_ptr = 0x0;
