@@ -12,6 +12,7 @@
 
 #include <stdbool.h>
 #include <stdatomic.h>
+#include <stdarg.h>
 
 #define COLOR_RED    "\x1B[38;5;196m"
 #define COLOR_PINK   "\x1B[38;5;212m"
@@ -29,6 +30,27 @@ static atomic_bool _log_mutex_ready = ATOMIC_VAR_INIT(false);
 static char buffer_a[2048];
 // Buffer B is used to compile the final log using the updated format string.
 static char buffer_b[2048];
+
+#include <psp2/io/fcntl.h>
+#include <psp2/io/stat.h>
+/* Steam Link Vita: mirror every log line to a file readable over FTP. */
+static SceUID sl_log_fd = -1;
+void sl_log_file(const char *line) {
+    if (sl_log_fd < 0) {
+        sceIoMkdir("ux0:data/steamlink", 0777);
+        sl_log_fd = sceIoOpen("ux0:data/steamlink/log.txt", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+        if (sl_log_fd < 0) return;
+    }
+    sceIoWrite(sl_log_fd, line, sceClibStrnlen(line, 4096));
+}
+void sl_logf(const char *fmt, ...) {
+    static char b[1024];
+    va_list ap; va_start(ap, fmt);
+    sceClibVsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    sceClibPrintf("%s", b);
+    sl_log_file(b);
+}
 
 void _log_print(int t, const char* fmt, ...) {
     if (!atomic_load_explicit(&_log_mutex_ready, memory_order_relaxed)) {
@@ -75,6 +97,7 @@ void _log_print(int t, const char* fmt, ...) {
     sceClibVsnprintf(buffer_b, sizeof(buffer_b), buffer_a, list);
     va_end(list);
     sceClibPrintf(buffer_b);
+    sl_log_file(buffer_b);
 
     if (atomic_load_explicit(&_log_mutex_ready, memory_order_relaxed)) {
         sceKernelUnlockLwMutex(&_log_mutex, 1);

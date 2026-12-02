@@ -42,6 +42,8 @@ extern "C" {
 #define l_error(...)   _log_print(LT_ERROR,   __VA_ARGS__)
 #define l_fatal(...)   _log_print(LT_FATAL,   __VA_ARGS__)
 
+void sl_logf(const char *fmt, ...);
+void sl_log_file(const char *line);
 void _log_print(int t, const char* fmt, ...)
                 __attribute__ ((format (printf, 2, 3)));
 

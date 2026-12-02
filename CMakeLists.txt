@@ -11,19 +11,19 @@ project(so_loader C CXX)
 include("${VITASDK}/share/vita.cmake" REQUIRED)
 
 # Vita application configuration
-set(VITA_APP_NAME "so-loader")
-set(VITA_TITLEID "SLDR00000")
-set(VITA_VPKNAME "so_loader")
+set(VITA_APP_NAME "Steam Link")
+set(VITA_TITLEID "STLK00001")
+set(VITA_VPKNAME "steamlink")
 set(VITA_VERSION "01.00")
-set(VITA_MKSFOEX_FLAGS "-d ATTRIBUTE2=12")
+# No ATTRIBUTE2=12: the enlarged budget forces Sony to close a suspended VitaOS first.
 
 # Optional: used for "send" and "dump" targets
 set(PSVITAIP "192.168.0.198" CACHE STRING "PSVita IP (for FTP access)")
 set(PARSECOREPATH "$ENV{PARSECOREPATH}" CACHE STRING "vita-parse-core main.py")
 
 # Game-specific definitions
-set(DATA_PATH "ux0:data/gamename/") # Path to data (with trailing /)
-set(SO_PATH "${DATA_PATH}main.so") # Path to .so
+set(DATA_PATH "ux0:data/steamlink/") # Path to data (with trailing /)
+set(SO_PATH "${DATA_PATH}libmain.so") # Path to .so
 add_definitions(-DDATA_PATH="${DATA_PATH}" -DSO_PATH="${SO_PATH}")
 
 # Port type
@@ -32,7 +32,7 @@ if (NDK_PORT)
   add_definitions(-DNDK_PORT)
 endif()
 
-option(USE_SCELIBC_IO "Use SceLibcBridge for IO and some other std functions" ON)
+option(USE_SCELIBC_IO "Use SceLibcBridge for IO and some other std functions" OFF)
 if (USE_SCELIBC_IO)
   add_definitions(-DUSE_SCELIBC_IO)
 endif()
@@ -108,7 +108,6 @@ set(SOURCES
     source/reimpl/time64.c
     source/utils/dialog.c
     source/utils/glutil.c
-    source/utils/init.c
     source/utils/logger.c
     source/utils/settings.c
     source/utils/utils.c
@@ -118,13 +117,17 @@ set(SOURCES
     lib/falso_jni/converter.c
     lib/sha1/sha1.c
     lib/fios/fios.c
-    lib/so_util/so_util.c)
+    lib/so_util/so_util.c
+    source/sl/sl_net.c
+    source/sl/sl_libc.c
+    source/sl/sl_media.c
+    source/sl/sl_window.c
+    source/sl/sl_table.c
+    source/sl/sl_sdl_table.c)
 
 if(NOT NDK_PORT)
 list(APPEND SOURCES
-  source/reimpl/asset_manager.cpp
-  source/reimpl/controls.c
-  source/reimpl/controls.h)
+  source/reimpl/asset_manager.cpp)
 endif()
 
 add_executable(${CMAKE_PROJECT_NAME} ${SOURCES})
@@ -191,6 +194,9 @@ endif()
 
 target_link_libraries(${CMAKE_PROJECT_NAME}
                       -Wl,--whole-archive pthread -Wl,--no-whole-archive
+                      SDL3_image SDL3_ttf SDL3
+                      harfbuzz freetype bz2 png tiff jpeg webpdemux webpmux webp sharpyuv lzma zstd
+                      SceNet_stub SceNetCtl_stub SceSysmodule_stub SceIofilemgr_stub SceProcessmgr_stub SceCamera_stub SceIme_stub SceVideodec_stub SceRtc_stub
                       OpenSLES
                       sndfile
                       mp3lame

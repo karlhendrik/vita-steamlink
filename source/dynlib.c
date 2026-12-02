@@ -1104,10 +1104,14 @@ so_default_dynlib default_dynlib[] = {
         { "uncompress", (uintptr_t)&uncompress },
 };
 
+extern so_default_dynlib *sl_merge_tables(const so_default_dynlib *def, int def_bytes, int *out_bytes);
+
 void *dlsym_soloader(void * handle, const char * symbol) {
-    for (int i = 0; i < sizeof(default_dynlib) / sizeof(default_dynlib[0]); i++) {
-        if (strcmp(symbol, default_dynlib[i].symbol) == 0) {
-            return &default_dynlib[i].func;
+    int bytes;
+    so_default_dynlib *t = sl_merge_tables(default_dynlib, sizeof(default_dynlib), &bytes);
+    for (int i = 0; i < bytes / (int)sizeof(so_default_dynlib); i++) {
+        if (strcmp(symbol, t[i].symbol) == 0) {
+            return (void *)t[i].func;
         }
     }
 
@@ -1120,5 +1124,16 @@ void resolve_imports(so_module* mod) {
     __sF_fake[1] = *stdout;
     __sF_fake[2] = *stderr;
 
-    so_resolve(mod, default_dynlib, sizeof(default_dynlib), 0);
+    int bytes;
+    so_default_dynlib *t = sl_merge_tables(default_dynlib, sizeof(default_dynlib), &bytes);
+    {
+        extern void sl_logf(const char *fmt, ...);
+        int n = bytes / (int)sizeof(so_default_dynlib), gi = -1, wi = -1;
+        for (int i = 0; i < n; i++) {
+            if (gi < 0 && !strcmp(t[i].symbol, "getenv")) gi = i;
+            if (wi < 0 && !strcmp(t[i].symbol, "iswalnum")) wi = i;
+        }
+        sl_logf("[sl] resolve %s: %d entries, first=%s getenv@%d iswalnum@%d\n", mod->soname ? mod->soname : "?", n, t[0].symbol, gi, wi);
+    }
+    so_resolve(mod, t, bytes, 0);
 }
