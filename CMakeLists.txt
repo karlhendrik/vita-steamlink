@@ -123,7 +123,8 @@ set(SOURCES
     source/sl/sl_media.c
     source/sl/sl_window.c
     source/sl/sl_table.c
-    source/sl/sl_sdl_table.c)
+    source/sl/sl_sdl_table.c
+    source/sl/sl_input.c)
 
 if(NOT NDK_PORT)
 list(APPEND SOURCES
