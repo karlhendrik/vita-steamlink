@@ -34,7 +34,7 @@
   D("__memcpy_chk", sl___memcpy_chk) D("__memset_chk", sl___memset_chk) D("__read_chk", sl___read_chk) \
   D("__strchr_chk", sl___strchr_chk) D("__strcpy_chk", sl___strcpy_chk) D("__strlen_chk", sl___strlen_chk) \
   D("__strncpy_chk2", sl___strncpy_chk2) D("__vsnprintf_chk", sl___vsnprintf_chk) D("__vsprintf_chk", sl___vsprintf_chk) \
-  D("_exit", sl__exit) D("exit", sl_exit) D("abort", sl_abort) D("gettid", sl_gettid) D("getentropy", sl_getentropy) \
+  D("_exit", sl__exit) D("exit", sl_exit) D("mkdir", sl_mkdir) D("abort", sl_abort) D("gettid", sl_gettid) D("getentropy", sl_getentropy) \
   D("android_set_abort_message", sl_android_set_abort_message) D("syslog", sl_syslog) D("uname", sl_uname) \
   D("openat", sl_openat) D("unlinkat", sl_unlinkat) D("stat64", sl_stat64) D("isatty", sl_isatty) \
   D("pathconf", sl_pathconf) D("statvfs", sl_statvfs) D("getpwuid_r", sl_getpwuid_r) \

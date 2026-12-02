@@ -226,3 +226,26 @@ void sl_abort(void) { sl_logf("[sl] abort() from %p\n", __builtin_return_address
 void sl_sdl_log_cb(void *ud, int category, int priority, const char *msg) {
     sl_logf("[SDL %d/%d] %s\n", category, priority, msg);
 }
+
+/* mkdir: Valve creates every parent ("ux0:", "ux0:/data", ...). The Vita
+ * refuses a device root and may not report EEXIST for existing folders. */
+/* Valve joins relative paths onto getcwd() ("app0:"), so a path can arrive as
+ * "app0:/app0:/ux0:/data". Keep only the part from the last device name on. */
+static const char *strip_dev_prefix(const char *path) {
+    const char *best = path, *seg = path;
+    for (const char *c = path; *c; c++) {
+        if (*c == ':' && (c[1] == '/' || c[1] == 0)) best = seg;
+        if (*c == '/') seg = c + 1;
+    }
+    return best;
+}
+int sl_mkdir(const char *path, int mode) {
+    if (path) path = strip_dev_prefix(path);
+    size_t n = path ? strlen(path) : 0;
+    if (n && (path[n - 1] == ':' || (n >= 2 && path[n - 2] == ':' && path[n - 1] == '/'))) { errno = EEXIST; return -1; }
+    struct stat st;
+    if (stat(path, &st) == 0) { errno = EEXIST; return -1; }
+    int r = mkdir(path, mode);
+    if (r < 0) l_debug("mkdir(%s) failed: errno %d", path, errno);
+    return r;
+}
