@@ -12,8 +12,10 @@
  *
  * SDL3's Vita driver exposes "PSVita Controller" (VID/PID 0, with a DB
  * mapping) but has no rear-touch buttons, guide, touchpad or gyro. So we:
- *   - attach a virtual SDL gamepad (default: PS4 controller VID/PID) whose
- *     Update callback samples sceCtrl + sceTouch (+ sceMotion) directly,
+ *   - attach a virtual SDL gamepad (default: PS4 controller VID/PID) fed by
+ *     our own high-priority input thread, which samples sceCtrl + sceTouch
+ *     (+ sceMotion) at poll_hz and flushes changes through SDL at once, so
+ *     libmain's HID path never waits for the main/render thread,
  *   - hide the original "PSVita Controller" from libmain (wrapped
  *     SDL_GetJoysticks/SDL_GetGamepads/SDL_IsGamepad + an event filter),
  *   - turn rear-touch quadrants / front-touch corners / button combos into
@@ -21,6 +23,8 @@
  *
  * Self-test: a line "--sl-input-test" in args.txt runs a 20 s event logger
  * (to log.txt and on screen) from a constructor, before libmain is loaded.
+ * It also shows the poll rate, the sceCtrl sample rate and event latencies.
+ * In normal runs the input thread logs a latency summary every 10 s of use.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,11 +36,16 @@
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
 #include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/threadmgr.h>
+#include <pthread.h>
 #include <SDL3/SDL.h>
+#include <so_util/so_util.h>
 
 extern void SDL_SetMainReady(void); /* SDL_main.h would redefine main */
 
 #include "utils/logger.h"
+
+extern so_module so_mod;  /* libmain, loaded by main.c */
 
 #define SL_DIR "ux0:data/steamlink/"
 #define CONTROLS_FILE SL_DIR "controls.txt"
@@ -102,7 +111,12 @@ static struct {
     int touchpad;            /* 0 off, 1 rear, 2 front */
     int gyro;
     float accel_sign;
-    int deadzone;            /* raw stick units, 0..127 */
+    int deadzone;            /* legacy: raw stick units 0..127, 0 = use stick_deadzone */
+    int stick_dz;            /* inner radial deadzone, % of stick travel */
+    int stick_outer;         /* outer edge treated as full deflection, % */
+    int poll_hz;             /* input thread rate */
+    int tap_ms;              /* shortest press delivered for a held-back combo tap */
+    int hid_boost;           /* raise libmain's HID report thread priority */
     Uint16 vid, pid;
     char name[48];
     struct { Uint32 in; int out; } combo[MAX_COMBOS];
@@ -147,8 +161,14 @@ static const char default_controls[] =
     "gyro = 0\n"
     "accel_sign = 1\n"
     "\n"
-    "# Stick deadzone in raw units 0..127 (Steam adds its own)\n"
-    "deadzone = 0\n"
+    "# Sticks: inner deadzone and outer edge in % of travel. The deadzone is\n"
+    "# radial and rescaled, so small moves stay smooth and the edge still gives\n"
+    "# full range. (Old key 'deadzone' in raw units 0..127 wins if > 0.)\n"
+    "stick_deadzone = 6\n"
+    "stick_outer = 4\n"
+    "\n"
+    "# Input thread poll rate in Hz (125..1000)\n"
+    "poll_hz = 500\n"
     "\n"
     "# Remap physical buttons: map_<button> = target\n"
     "# buttons: cross circle square triangle select start up down left right l r\n"
@@ -237,6 +257,11 @@ static void apply_line(char *line) {
     else if (!strcasecmp(k, "gyro")) cfg.gyro = atoi(v);
     else if (!strcasecmp(k, "accel_sign")) cfg.accel_sign = atoi(v) < 0 ? -1.0f : 1.0f;
     else if (!strcasecmp(k, "deadzone")) cfg.deadzone = SDL_clamp(atoi(v), 0, 127);
+    else if (!strcasecmp(k, "stick_deadzone")) cfg.stick_dz = SDL_clamp(atoi(v), 0, 50);
+    else if (!strcasecmp(k, "stick_outer")) cfg.stick_outer = SDL_clamp(atoi(v), 0, 30);
+    else if (!strcasecmp(k, "poll_hz")) cfg.poll_hz = SDL_clamp(atoi(v), 125, 1000);
+    else if (!strcasecmp(k, "tap_ms")) cfg.tap_ms = SDL_clamp(atoi(v), 0, 200);
+    else if (!strcasecmp(k, "hid_boost")) cfg.hid_boost = atoi(v);
     else if (!strcasecmp(k, "combo")) parse_combo(v);
     else if (!strcasecmp(k, "combo_ms")) cfg.combo_ms = SDL_clamp(atoi(v), 0, 500);
     else sl_logf("[input] unknown key '%s'\n", k);
@@ -262,6 +287,11 @@ static void load_config(void) {
     cfg.front_corner = 0.12f;
     cfg.accel_sign = 1.0f;
     cfg.combo_ms = 60;
+    cfg.stick_dz = 6;
+    cfg.stick_outer = 4;
+    cfg.poll_hz = 500;
+    cfg.tap_ms = 40;
+    cfg.hid_boost = 1;
     set_type("ps4");
     cfg.combo[0].in = BIT(SDL_GAMEPAD_BUTTON_BACK) | BIT(SDL_GAMEPAD_BUTTON_START);
     cfg.combo[0].out = SDL_GAMEPAD_BUTTON_GUIDE;
@@ -287,16 +317,22 @@ static void load_config(void) {
     if (cfg.touchpad == 1) cfg.rear_enabled = 0;
 }
 
-/* ---- device state (touched only from the joystick Update callback) ---- */
+/* ---- device state ----
+ * Everything below up to the rumble/LED/sensor callbacks is touched only by
+ * the input thread (input_thread_fn). The SDL virtual joystick setters and
+ * SDL_UpdateJoysticks run there with the SDL joystick lock held, so changes
+ * reach libmain without waiting for the main thread (see sl_input_thread
+ * notes further down). */
 static SDL_JoystickID vpad_id, hidden_id;
-static SDL_Joystick *vpad;
 static int ctrl_port = 1, ctrl_port_type = -1;
 static Uint64 port_check_ms;
 static SceTouchPanelInfo panel[2];
-static int sensors_on, motion_started;
+static volatile int sensors_on;
+static int motion_started;
 static unsigned last_motion_counter;
 static Uint32 out_prev;      /* last reported target mask */
 static Sint16 axes_prev[6];
+static Uint8 raw_prev[4];    /* last raw stick values that were reported */
 static int tp_down_prev[2];
 
 /* exported for the self-test display */
@@ -330,13 +366,27 @@ static int any_front_zone(void) {
     return 0;
 }
 
-static Sint16 stick(int v) {
-    int r = (v - 128) * 258;
-    return (Sint16)SDL_clamp(r, -32768, 32767);
+/* Raw 0..255 stick pair -> SDL axes with a scaled radial deadzone: inside the
+ * deadzone is 0, outside it the range is stretched so the outer edge (minus
+ * stick_outer) is full deflection. Up and left are negative, as SDL expects. */
+static void stick_pair(int rx, int ry, Sint16 *ox, Sint16 *oy) {
+    float x = (rx - 127.5f) / 127.5f, y = (ry - 127.5f) / 127.5f;
+    float dz = cfg.deadzone ? cfg.deadzone / 127.5f : cfg.stick_dz / 100.0f;
+    float edge = 1.0f - cfg.stick_outer / 100.0f;
+    float m = SDL_sqrtf(x * x + y * y);
+    if (m <= dz || edge <= dz) { *ox = *oy = 0; return; }
+    float s = (m - dz) / (edge - dz);
+    if (s > 1.0f) s = 1.0f;
+    s /= m;
+    /* rescaling the vector keeps the direction; clamp per axis (corners) */
+    float fx = SDL_clamp(x * s, -1.0f, 1.0f), fy = SDL_clamp(y * s, -1.0f, 1.0f);
+    *ox = (Sint16)(fx < 0 ? fx * 32768.0f : fx * 32767.0f);
+    *oy = (Sint16)(fy < 0 ? fy * 32768.0f : fy * 32767.0f);
 }
 
 /* Combo filter: holds combo inputs back up to combo_ms so a chord never leaks
- * a single press; a tap shorter than that is still delivered as a short pulse. */
+ * a single press; a tap shorter than that is still delivered, held for at
+ * least tap_ms so the PC side and the game cannot miss it. */
 enum { CS_IDLE, CS_HOLD, CS_PASS, CS_EAT, CS_PULSE };
 static Uint8 cstate[32];
 static Uint64 cstart[32];
@@ -359,7 +409,7 @@ static Uint32 apply_combos(Uint32 raw, Uint64 now) {
             if (cstate[b] == CS_HOLD) out &= ~BIT(b);
             break;
         case CS_HOLD:
-            if (!down) { cstate[b] = CS_PULSE; out |= BIT(b); }
+            if (!down) { cstate[b] = CS_PULSE; cstart[b] = now; out |= BIT(b); }
             else if (now - cstart[b] >= (Uint64)cfg.combo_ms) cstate[b] = CS_PASS;
             else out &= ~BIT(b);
             break;
@@ -370,9 +420,10 @@ static Uint32 apply_combos(Uint32 raw, Uint64 now) {
             out &= ~BIT(b);
             if (!down) cstate[b] = CS_IDLE;
             break;
-        case CS_PULSE:  /* one update down, then released */
-            cstate[b] = CS_IDLE;
+        case CS_PULSE:  /* released tap: report it down for tap_ms, then up */
             if (down) { cstate[b] = CS_HOLD; cstart[b] = now; out &= ~BIT(b); }
+            else if (now - cstart[b] < (Uint64)cfg.tap_ms) out |= BIT(b);
+            else cstate[b] = CS_IDLE;
             break;
         }
     }
@@ -390,15 +441,57 @@ static void refresh_port(Uint64 now) {
     ctrl_port_type = pi.port[ctrl_port];
 }
 
-static void SDLCALL vpad_update(void *ud) {
-    (void)ud;
-    if (!vpad) return;
-    Uint64 now = SDL_GetTicks();
+/* ---- input thread ----
+ * libmain does not read the gamepad on its main thread: every
+ * CHIDDeviceSDLGamepad registers an SDL event *watch* (called synchronously
+ * by SDL_PushEvent, on the pushing thread) that turns gamepad events into
+ * queued HID states and commits them on SDL_EVENT_GAMEPAD_UPDATE_COMPLETE.
+ * libmain's HID report thread (CStreamPlayer::RunHIDDeviceReportThread, an
+ * ~8 ms ThreadSleep loop) then Read()s those states and sends them.
+ *
+ * Before, our virtual pad was sampled in its SDL Update callback, i.e. only
+ * when the main thread ran SDL_PumpEvents once per rendered frame, so a busy
+ * or stalled frame delayed input and taps shorter than a frame were lost.
+ * Now a dedicated high-priority thread samples sceCtrl/sceTouch at poll_hz
+ * and, on any change, sets the virtual joystick state and runs
+ * SDL_UpdateJoysticks itself, all under SDL_LockJoysticks. The events and
+ * libmain's watch therefore run right here, independent of the frame rate.
+ *
+ * Idea credit: VitaRPS5 (github.com/mauricio-gg/vitaki-vitarps5, AGPL-3.0)
+ * polls sceCtrlPeekBufferPositive/sceTouchPeek from its own raised-priority
+ * input thread every 2 ms and sends straight to the session; this thread
+ * follows that design. No VitaRPS5 code is copied. */
+#define INPUT_THREAD_PRIORITY 64   /* highest user priority; the loop sleeps ~all the time */
+
+static volatile int input_thread_run;
+static pthread_t input_thread;
+
+/* stats, written by the input thread (and the HID Read hook), read by logs */
+static struct {
+    Uint32 polls, ctrl_samples, changes;
+    Uint64 window_start_us;
+    Uint64 last_ctrl_ts;
+    Uint64 push_sum_us, push_max_us;     /* change detected -> libmain watch done */
+    Uint64 age_sum_us, age_max_us;       /* sceCtrl sample -> change detected */
+    Uint32 age_n;
+    Uint64 read_sum_us, read_max_us;     /* change detected -> HID thread Read() */
+    Uint32 read_n;
+    float last_hz, last_sample_hz;
+} st;
+static volatile Uint64 pending_change_us;  /* oldest change not yet Read() by libmain */
+
+static Uint64 now_us(void) { return sceKernelGetProcessTimeWide(); }
+
+/* One sample of everything; returns 1 if something was sent to SDL. */
+static int poll_once(void) {
+    Uint64 t_detect = now_us();
+    Uint64 now = t_detect / 1000;
     refresh_port(now);
 
     SceCtrlData pad;
     memset(&pad, 0, sizeof pad);
     if (sceCtrlPeekBufferPositive2(ctrl_port, &pad, 1) < 0) sceCtrlPeekBufferPositive2(0, &pad, 1);
+    if (pad.timeStamp != st.last_ctrl_ts) { st.last_ctrl_ts = pad.timeStamp; st.ctrl_samples++; }
     unsigned btn = pad.buttons & ~SCE_CTRL_INTERCEPTED;
     /* The handheld's L/R may arrive as the L2/R2 (LTRIGGER/RTRIGGER) bits. */
     if (ctrl_port_type != SCE_CTRL_TYPE_DS3 && ctrl_port_type != SCE_CTRL_TYPE_DS4) {
@@ -411,6 +504,9 @@ static void SDLCALL vpad_update(void *ud) {
     for (int p = 0; p < P_COUNT; p++)
         if ((btn & phys[p].sce) && cfg.map[p] != T_NONE) out |= BIT(cfg.map[p]);
 
+    /* touchpad fingers: [finger] = {down, x, y} */
+    int tp_on = 0, tp_down[2] = { 0, 0 };
+    float tp_x[2] = { 0, 0 }, tp_y[2] = { 0, 0 };
     SceTouchData td;
     dbg_rear_n = dbg_front_n = 0;
     if (cfg.rear_enabled || cfg.touchpad == 1) {
@@ -422,14 +518,12 @@ static void SDLCALL vpad_update(void *ud) {
                     int z = (y < 0.5f ? Z_TL : Z_BL) + (x < 0.5f ? 0 : 1);
                     if (cfg.rear[z] != T_NONE) out |= BIT(cfg.rear[z]);
                 }
-            if (cfg.touchpad == 1)
-                for (int f = 0; f < 2; f++) {
-                    int down = f < (int)td.reportNum;
-                    if (down || tp_down_prev[f])
-                        SDL_SetJoystickVirtualTouchpad(vpad, 0, f, down,
-                            down ? norm_x(1, td.report[f].x) : 0, down ? norm_y(1, td.report[f].y) : 0, down ? 1.0f : 0);
-                    tp_down_prev[f] = down;
+            if (cfg.touchpad == 1) {
+                tp_on = 1;
+                for (int f = 0; f < 2 && f < (int)td.reportNum; f++) {
+                    tp_down[f] = 1; tp_x[f] = norm_x(1, td.report[f].x); tp_y[f] = norm_y(1, td.report[f].y);
                 }
+            }
         }
     }
     if (any_front_zone() || cfg.touchpad == 2) {
@@ -439,58 +533,187 @@ static void SDLCALL vpad_update(void *ud) {
                 int z = front_zone(norm_x(0, td.report[i].x), norm_y(0, td.report[i].y));
                 if (z >= 0) out |= BIT(cfg.front[z]);
             }
-            if (cfg.touchpad == 2)
-                for (int f = 0; f < 2; f++) {
-                    int down = f < (int)td.reportNum;
-                    if (down || tp_down_prev[f])
-                        SDL_SetJoystickVirtualTouchpad(vpad, 0, f, down,
-                            down ? norm_x(0, td.report[f].x) : 0, down ? norm_y(0, td.report[f].y) : 0, down ? 1.0f : 0);
-                    tp_down_prev[f] = down;
+            if (cfg.touchpad == 2) {
+                tp_on = 1;
+                for (int f = 0; f < 2 && f < (int)td.reportNum; f++) {
+                    tp_down[f] = 1; tp_x[f] = norm_x(0, td.report[f].x); tp_y[f] = norm_y(0, td.report[f].y);
                 }
+            }
         }
     }
 
     out = apply_combos(out, now);
     dbg_out = out;
 
-    /* Buttons: virtual indices follow SDL's automatic mapping order, which is
-     * enum order for the buttons we declare (0..14, then touchpad = 15). */
-    Uint32 changed = (out ^ out_prev) & 0x7fff;
-    for (int b = 0; changed; b++, changed >>= 1)
-        if (changed & 1) SDL_SetJoystickVirtualButton(vpad, b, (out & BIT(b)) != 0);
-    if ((out ^ out_prev) & BIT(SDL_GAMEPAD_BUTTON_TOUCHPAD))
-        SDL_SetJoystickVirtualButton(vpad, 15, (out & BIT(SDL_GAMEPAD_BUTTON_TOUCHPAD)) != 0);
-    out_prev = out;
-
-    /* Axes */
-    int lx = pad.lx, ly = pad.ly, rx = pad.rx, ry = pad.ry;
-    if (cfg.deadzone) {
-        int dz2 = cfg.deadzone * cfg.deadzone;
-        if ((lx - 128) * (lx - 128) + (ly - 128) * (ly - 128) < dz2) lx = ly = 128;
-        if ((rx - 128) * (rx - 128) + (ry - 128) * (ry - 128) < dz2) rx = ry = 128;
+    /* Sticks: ignore single-count ADC flicker (Vita sticks jitter by ~1 count
+     * at rest and while held), but always pass a return to rest or an edge. */
+    Uint8 raw[4] = { pad.lx, pad.ly, pad.rx, pad.ry };
+    for (int i = 0; i < 4; i++) {
+        int d = raw[i] - raw_prev[i];
+        if (d >= 2 || d <= -2 || raw[i] == 0 || raw[i] == 255) raw_prev[i] = raw[i];
     }
     Sint16 ax[6];
-    ax[0] = stick(lx); ax[1] = stick(ly); ax[2] = stick(rx); ax[3] = stick(ry);
+    stick_pair(raw_prev[0], raw_prev[1], &ax[0], &ax[1]);
+    stick_pair(raw_prev[2], raw_prev[3], &ax[2], &ax[3]);
     int lt = (out & BIT(T_LT)) ? 255 : pad.lt, rt = (out & BIT(T_RT)) ? 255 : pad.rt;
     ax[4] = (Sint16)(lt * 257 - 32768);
     ax[5] = (Sint16)(rt * 257 - 32768);
-    for (int i = 0; i < 6; i++)
-        if (ax[i] != axes_prev[i]) { SDL_SetJoystickVirtualAxis(vpad, i, ax[i]); axes_prev[i] = ax[i]; }
 
-    /* Motion */
-    if (sensors_on) {
-        SceMotionSensorState ms;
-        if (sceMotionGetSensorState(&ms, 1) >= 0 && ms.counter != last_motion_counter) {
-            last_motion_counter = ms.counter;
+    int axes_changed = memcmp(ax, axes_prev, sizeof ax) != 0;
+    int tp_changed = tp_on && (tp_down[0] || tp_down[1] || tp_down_prev[0] || tp_down_prev[1]);
+    int motion_new = 0;
+    SceMotionSensorState ms;
+    if (sensors_on && sceMotionGetSensorState(&ms, 1) >= 0 && ms.counter != last_motion_counter) {
+        last_motion_counter = ms.counter;
+        motion_new = 1;
+    }
+    if (out == out_prev && !axes_changed && !tp_changed && !motion_new) return 0;
+
+    SDL_LockJoysticks();
+    SDL_Joystick *vj = vpad_id ? SDL_GetJoystickFromID(vpad_id) : NULL;
+    if (vj) {
+        /* Buttons: virtual indices follow SDL's automatic mapping order, which
+         * is enum order for the buttons we declare (0..14, then touchpad = 15). */
+        Uint32 changed = (out ^ out_prev) & 0x7fff;
+        for (int b = 0; changed; b++, changed >>= 1)
+            if (changed & 1) SDL_SetJoystickVirtualButton(vj, b, (out & BIT(b)) != 0);
+        if ((out ^ out_prev) & BIT(SDL_GAMEPAD_BUTTON_TOUCHPAD))
+            SDL_SetJoystickVirtualButton(vj, 15, (out & BIT(SDL_GAMEPAD_BUTTON_TOUCHPAD)) != 0);
+        for (int i = 0; i < 6; i++)
+            if (ax[i] != axes_prev[i]) SDL_SetJoystickVirtualAxis(vj, i, ax[i]);
+        if (tp_changed)
+            for (int f = 0; f < 2; f++)
+                if (tp_down[f] || tp_down_prev[f])
+                    SDL_SetJoystickVirtualTouchpad(vj, 0, f, tp_down[f], tp_x[f], tp_y[f], tp_down[f] ? 1.0f : 0);
+        if (motion_new) {
             Uint64 ts = (Uint64)ms.hostTimestamp * 1000;
             float a[3] = { ms.accelerometer.x * SDL_STANDARD_GRAVITY * cfg.accel_sign,
                            ms.accelerometer.y * SDL_STANDARD_GRAVITY * cfg.accel_sign,
                            ms.accelerometer.z * SDL_STANDARD_GRAVITY * cfg.accel_sign };
             float g[3] = { ms.gyro.x, ms.gyro.y, ms.gyro.z };
-            SDL_SendJoystickVirtualSensorData(vpad, SDL_SENSOR_ACCEL, ts, a, 3);
-            SDL_SendJoystickVirtualSensorData(vpad, SDL_SENSOR_GYRO, ts, g, 3);
+            SDL_SendJoystickVirtualSensorData(vj, SDL_SENSOR_ACCEL, ts, a, 3);
+            SDL_SendJoystickVirtualSensorData(vj, SDL_SENSOR_GYRO, ts, g, 3);
+        }
+        /* Flush now: sends the joystick/gamepad events, runs libmain's event
+         * watch (HID state + commit) on this thread, queues them for the UI. */
+        SDL_UpdateJoysticks();
+    }
+    SDL_UnlockJoysticks();
+    if (!vj) return 0;
+
+    int input_changed = out != out_prev || axes_changed || tp_changed;
+    out_prev = out;
+    memcpy(axes_prev, ax, sizeof ax);
+    tp_down_prev[0] = tp_down[0]; tp_down_prev[1] = tp_down[1];
+    if (input_changed) {
+        Uint64 t_done = now_us(), d = t_done - t_detect;
+        st.changes++;
+        st.push_sum_us += d;
+        if (d > st.push_max_us) st.push_max_us = d;
+        if (pad.timeStamp && pad.timeStamp <= t_detect && t_detect - pad.timeStamp < 1000000) {
+            Uint64 age = t_detect - pad.timeStamp;
+            st.age_sum_us += age; st.age_n++;
+            if (age > st.age_max_us) st.age_max_us = age;
+        }
+        if (!pending_change_us) pending_change_us = t_detect;
+    }
+    return 1;
+}
+
+static void log_stats(Uint64 t) {
+    Uint64 w = t - st.window_start_us;
+    if (w < 10000000) return;
+    st.last_hz = st.polls * 1e6f / w;
+    st.last_sample_hz = st.ctrl_samples * 1e6f / w;
+    static int windows;
+    if (st.changes || windows++ < 2)  /* the first two windows always: rates */
+        sl_logf("[input] poll %.0f Hz, sceCtrl %.0f samples/s, %u changes: sample->detect avg %llu max %llu us, "
+                "detect->libmain avg %llu max %llu us, detect->HID read avg %llu max %llu us (%u)\n",
+                st.last_hz, st.last_sample_hz, st.changes,
+                st.age_n ? st.age_sum_us / st.age_n : 0ULL, st.age_max_us,
+                st.push_sum_us / st.changes, st.push_max_us,
+                st.read_n ? st.read_sum_us / st.read_n : 0ULL, st.read_max_us, st.read_n);
+    Uint64 keep = st.last_ctrl_ts;
+    float hz = st.last_hz, shz = st.last_sample_hz;
+    memset(&st, 0, sizeof st);
+    st.window_start_us = t;
+    st.last_ctrl_ts = keep;
+    st.last_hz = hz; st.last_sample_hz = shz;
+}
+
+static void *input_thread_fn(void *arg) {
+    (void)arg;
+    sceKernelChangeThreadPriority(0, INPUT_THREAD_PRIORITY);
+    sl_logf("[input] input thread: %d Hz, priority %d\n", cfg.poll_hz, sceKernelGetThreadCurrentPriority());
+    Uint64 period = 1000000 / (Uint64)cfg.poll_hz;
+    Uint64 next = now_us();
+    st.window_start_us = next;
+    while (input_thread_run) {
+        poll_once();
+        st.polls++;
+        Uint64 t = now_us();
+        log_stats(t);
+        next += period;
+        if (next <= t) next = t + period / 2;   /* fell behind: don't burst */
+        sceKernelDelayThread((SceUInt)(next - t));
+    }
+    return NULL;
+}
+
+static void start_input_thread(void) {
+    if (input_thread_run) return;
+    input_thread_run = 1;
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setstacksize(&a, 128 * 1024);  /* SDL + libmain's event watch run on it */
+    if (pthread_create(&input_thread, &a, input_thread_fn, NULL) != 0) {
+        input_thread_run = 0;
+        sl_logf("[input] could not start the input thread\n");
+    }
+    pthread_attr_destroy(&a);
+}
+
+/* ---- libmain HID Read() hook: measures when the report thread picks a change up ---- */
+static int (*orig_hid_read)(void *self, unsigned char *buf, unsigned len, int timeout);
+static int hid_read_boosted;
+
+static int hid_read_hook(void *self, unsigned char *buf, unsigned len, int timeout) {
+    if (!hid_read_boosted) {
+        hid_read_boosted = 1;
+        int before = sceKernelGetThreadCurrentPriority();
+        if (cfg.hid_boost) sceKernelChangeThreadPriority(0, INPUT_THREAD_PRIORITY + 1);
+        sl_logf("[input] HID report thread 0x%x priority %d -> %d\n", sceKernelGetThreadId(), before,
+                sceKernelGetThreadCurrentPriority());
+    }
+    int r = orig_hid_read(self, buf, len, timeout);
+    if (r > 0) {
+        Uint64 p = pending_change_us;
+        if (p) {
+            pending_change_us = 0;
+            Uint64 d = now_us() - p;
+            st.read_sum_us += d; st.read_n++;
+            if (d > st.read_max_us) st.read_max_us = d;
         }
     }
+    return r;
+}
+
+static void hook_hid_read(void) {
+    static int done;
+    if (done || !so_mod.text_base) return;
+    done = 1;
+    uintptr_t vt = so_symbol(&so_mod, "_ZTV20CHIDDeviceSDLGamepad");
+    uintptr_t rd = so_symbol(&so_mod, "_ZN20CHIDDeviceSDLGamepad4ReadEPhji");
+    if (!vt || !rd) { sl_logf("[input] HID Read hook: symbols not found\n"); return; }
+    uintptr_t *slot = (uintptr_t *)vt;
+    for (int i = 2; i < 16; i++)  /* 64-byte vtable: offset-to-top, typeinfo, 14 slots */
+        if ((slot[i] | 1) == (rd | 1)) {
+            orig_hid_read = (void *)slot[i];
+            slot[i] = (uintptr_t)&hid_read_hook;
+            sl_logf("[input] HID Read hooked (vtable slot %d)\n", i - 2);
+            return;
+        }
+    sl_logf("[input] HID Read hook: slot not found\n");
 }
 
 static bool SDLCALL vpad_rumble(void *ud, Uint16 lo, Uint16 hi) {
@@ -588,7 +811,6 @@ static int joystick_present(SDL_JoystickID id) {
 
 static void attach_vpad(void) {
     if (vpad_id && joystick_present(vpad_id)) return;
-    vpad = NULL;
 
     for (int port = 0; port < 2; port++) {
         sceTouchGetPanelInfo(port, &panel[port]);
@@ -613,7 +835,7 @@ static void attach_vpad(void) {
     d.nsensors = cfg.gyro ? 2 : 0;
     d.sensors = cfg.gyro ? sens : NULL;
     d.name = cfg.name;
-    d.Update = vpad_update;
+    d.Update = NULL;   /* state is pushed by the input thread, not pulled per frame */
     d.Rumble = vpad_rumble;
     d.SetLED = vpad_led;
     d.SetSensorsEnabled = vpad_sensors;
@@ -630,9 +852,14 @@ static void attach_vpad(void) {
         if (clash <= 1) break;
         SDL_DetachVirtualJoystick(vpad_id);
     }
+    SDL_LockJoysticks();
     memset(axes_prev, 0, sizeof axes_prev);
     out_prev = 0;
-    vpad = SDL_OpenJoystick(vpad_id); /* keeps Update running even before libmain opens it */
+    tp_down_prev[0] = tp_down_prev[1] = 0;
+    SDL_UnlockJoysticks();
+    /* Keep it open so the input thread can always reach it by ID, also
+     * before libmain opens it and while it re-enumerates. */
+    SDL_OpenJoystick(vpad_id);
     find_hidden();
     SDL_SetEventFilter(input_filter, NULL);
     char guid[64];
@@ -642,12 +869,18 @@ static void attach_vpad(void) {
     char *m = SDL_GetGamepadMappingForID(vpad_id);
     sl_logf("[input] mapping: %s\n", m ? m : "(none)");
     SDL_free(m);
+    start_input_thread();
 }
 
 /* ---- wrappers installed in libmain's SDL import table ---- */
+static int in_selftest;
+
 bool sl_SDL_InitSubSystem(SDL_InitFlags flags) {
     bool r = SDL_InitSubSystem(flags);
-    if (SDL_WasInit(SDL_INIT_JOYSTICK)) attach_vpad();
+    if (SDL_WasInit(SDL_INIT_JOYSTICK)) {
+        attach_vpad();
+        if (!in_selftest) hook_hid_read();
+    }
     return r;
 }
 
@@ -669,7 +902,12 @@ bool sl_SDL_IsGamepad(SDL_JoystickID id) { return id != hidden_id && SDL_IsGamep
 static const char *btn_short[] = { "A", "B", "X", "Y", "Back", "Guide", "Start", "L3", "R3", "L1", "R1",
                                    "Up", "Down", "Left", "Right", "Misc", "P1", "P2", "P3", "P4", "Pad" };
 
+/* self-test: event queue wait (push on the input thread -> main thread poll) */
+static Uint64 qwait_sum_ns, qwait_max_ns;
+static Uint32 qwait_n;
+
 static void run_selftest(void) {
+    in_selftest = 1;
     sl_logf("[input-test] Steam Link input self-test (20 s)\n");
     sl_logf("[input-test] config: type %04x:%04x rear=%d rear_tl=%s rear_tr=%s rear_bl=%s rear_br=%s touchpad=%d gyro=%d combos=%d\n",
             cfg.vid, cfg.pid, cfg.rear_enabled, target_name(cfg.rear[0]), target_name(cfg.rear[1]),
@@ -715,6 +953,11 @@ static void run_selftest(void) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             Uint64 ms = SDL_GetTicks() - t0;
+            if (e.type >= SDL_EVENT_GAMEPAD_AXIS_MOTION && e.type <= SDL_EVENT_GAMEPAD_BUTTON_UP && e.common.timestamp) {
+                Uint64 w = SDL_GetTicksNS() - e.common.timestamp;
+                qwait_sum_ns += w; qwait_n++;
+                if (w > qwait_max_ns) qwait_max_ns = w;
+            }
             switch (e.type) {
             case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
             case SDL_EVENT_GAMEPAD_BUTTON_UP:
@@ -784,6 +1027,8 @@ static void run_selftest(void) {
             snprintf(line, sizeof line, "LX %6d LY %6d RX %6d RY %6d", axes_prev[0], axes_prev[1], axes_prev[2], axes_prev[3]);
             SDL_RenderDebugText(ren, 8, y, line); y += 16;
             snprintf(line, sizeof line, "LT %6d RT %6d  rear %d  front %d", axes_prev[4], axes_prev[5], dbg_rear_n, dbg_front_n);
+            SDL_RenderDebugText(ren, 8, y, line); y += 16;
+            snprintf(line, sizeof line, "poll %.0f Hz  sceCtrl %.0f/s", st.last_hz, st.last_sample_hz);
             SDL_RenderDebugText(ren, 8, y, line); y += 24;
             SDL_RenderDebugText(ren, 8, y, "log: ux0:data/steamlink/log.txt");
             SDL_RenderPresent(ren);
@@ -791,6 +1036,9 @@ static void run_selftest(void) {
             SDL_Delay(5);
         }
     }
+    sl_logf("[input-test] main-thread queue wait for gamepad events (old path): avg %llu max %llu us over %u\n",
+            qwait_n ? qwait_sum_ns / qwait_n / 1000 : 0ULL, qwait_max_ns / 1000, qwait_n);
+    log_stats(now_us() + 10000000);  /* flush the input thread's numbers */
     sl_logf("[input-test] done\n");
     sceKernelExitProcess(0);
 }
