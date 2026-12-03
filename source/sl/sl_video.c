@@ -38,6 +38,8 @@
 #include <stdbool.h>
 #include <malloc.h>
 #include <pthread.h>
+#include <time.h>
+#include <sys/time.h>
 #include <psp2/videodec.h>
 #include <psp2/sysmodule.h>
 #include <psp2/kernel/sysmem.h>
@@ -386,9 +388,10 @@ int sl_AMediaCodec_delete(AMediaCodec *c) {
     return 0;
 }
 
+static uint32_t n_dqin_fail; /* dequeueInputBuffer said "try later" */
 ssize_t sl_AMediaCodec_dequeueInputBuffer(AMediaCodec *c, int64_t timeoutUs) {
-    if (!c || !c->started) return -1;  /* AMEDIACODEC_INFO_TRY_AGAIN_LATER */
-    if (c->in_busy) return -1;
+    if (!c || !c->started) { n_dqin_fail++; return -1; }  /* AMEDIACODEC_INFO_TRY_AGAIN_LATER */
+    if (c->in_busy) { n_dqin_fail++; return -1; }
     c->in_busy = 1;
     return 0;
 }
@@ -770,6 +773,145 @@ static void thread_line(const char *what, SceUID tid, uint64_t *last_clk, uint32
          ti.waitType, used, ms, ms ? used * 100 / ms : 0, ti.threadPreemptCount);
 }
 
+/* ---- libmain's video pipeline, seen through CStreamDecoderVideoStandalone's vtable ----
+ * Network packets go to DecodeFrame (vtable 0x24), which files them in a list of
+ * partial frames; OnThink (0x10) hands at most one complete frame per call to
+ * FinalDecode (0x38), which calls BSubmitFrame. OnThink's return value is the
+ * decode thread's next wait (1 ms if frames remain, else until the next packet).
+ * We wrap the three slots to count calls and snapshot the list head, so the log
+ * shows where frames stop. Field offsets are from the 1.4.9 libmain decompile. */
+typedef uint32_t (*think_fn)(void *);
+typedef void (*decf_fn)(void *, void *);
+typedef void (*final_fn)(void *, void *);
+static think_fn pipe_think;
+static decf_fn pipe_decf;
+static final_fn pipe_final;
+static void *(*pipe_frame_data)(void *);
+static struct {
+    uint32_t think, think_1ms, think_inf, decf, decf_key, decf_gap, final;
+    SceUID think_thr, decf_thr;
+    /* snapshot at the last OnThink entry */
+    uint32_t n_part, head, e0e2, d345, x164, x40, x48;
+    uint32_t h0, h4, h8, hc, h10;
+    /* where the decode thread's time goes (us) */
+    uint64_t t_think, t_final, t_gap, last_think_end;
+    uint32_t max_final, max_gap;
+    /* the player's half of FinalDecode (IStreamPlayer vtable 0x20) */
+    uint64_t t_decf;
+    uint32_t max_decf;
+} P;
+static inline uint32_t rd32(const void *o, int off) { return *(const volatile uint32_t *)((const char *)o + off); }
+static inline uint8_t rd8(const void *o, int off) { return *(const volatile uint8_t *)((const char *)o + off); }
+
+extern SceUID sl_tw_thread, pthr_watch_thread;
+extern uint64_t pthr_watch_lock_us;
+extern uint32_t pthr_watch_lock_max, pthr_watch_lock_slow;
+extern struct sl_tw_stats { uint32_t n, n_mono, n_timeout, max_us; uint64_t req_us, act_us; } sl_tw;
+static uint32_t sl_pipe_OnThink(void *self) {
+    P.think_thr = sceKernelGetThreadId();
+    sl_tw_thread = P.think_thr;
+    pthr_watch_thread = P.think_thr;
+    P.n_part = rd32(self, 0x180);
+    P.head = rd32(self, 0x174);
+    P.e0e2 = rd32(self, 0xe0);
+    P.d345 = rd8(self, 0xd3) | rd8(self, 0xd4) << 8 | rd8(self, 0xd5) << 16;
+    P.x164 = rd32(self, 0x164);
+    P.x40 = rd32(self, 0x40);
+    P.x48 = rd8(self, 0x48);
+    if (P.head != 0xffffffff && rd32(self, 0x168)) {
+        const char *e = (const char *)rd32(self, 0x168) + P.head * 0x24;
+        P.h0 = rd32(e, 0); P.h4 = rd32(e, 4); P.h8 = rd8(e, 8); P.hc = rd32(e, 0xc); P.h10 = rd32(e, 0x10);
+    } else {
+        P.h0 = P.h4 = P.h8 = P.hc = P.h10 = 0;
+    }
+    uint64_t t0 = now_us();
+    if (P.last_think_end) {
+        uint32_t gap = (uint32_t)(t0 - P.last_think_end);
+        P.t_gap += gap;
+        if (gap > P.max_gap) P.max_gap = gap;
+    }
+    uint32_t r = pipe_think(self);
+    P.last_think_end = now_us();
+    P.t_think += P.last_think_end - t0;
+    P.think++;
+    if (r == 1) P.think_1ms++;
+    else if (r == 0xffffffff) P.think_inf++;
+    return r;
+}
+
+static void sl_pipe_DecodeFrame(void *self, void *frame) {
+    P.decf++;
+    P.decf_thr = sceKernelGetThreadId();
+    const uint8_t *d = pipe_frame_data ? pipe_frame_data(frame) : NULL;
+    if (d) {
+        uint16_t seq = d[0] | d[1] << 8;
+        if (d[2] & 0x10) P.decf_key++;
+        else if (seq != (uint16_t)rd32(self, 0xe0)) P.decf_gap++;
+    }
+    uint64_t t0 = now_us();
+    pipe_decf(self, frame);
+    uint32_t dt = (uint32_t)(now_us() - t0);
+    P.t_decf += dt;
+    if (dt > P.max_decf) P.max_decf = dt;
+}
+
+static void sl_pipe_FinalDecode(void *self, void *vf) {
+    P.final++;
+    uint64_t t0 = now_us();
+    pipe_final(self, vf);
+    uint32_t dt = (uint32_t)(now_us() - t0);
+    P.t_final += dt;
+    if (dt > P.max_final) P.max_final = dt;
+}
+
+static void pipe_patch(so_module *mod) {
+    uintptr_t vt = so_symbol(mod, "_ZTV29CStreamDecoderVideoStandalone");
+    pipe_frame_data = (void *(*)(void *))so_symbol(mod, "_ZN12CStreamFrame12GetFrameDataEv");
+    if (!vt) { vlog("[pipe] no CStreamDecoderVideoStandalone vtable"); return; }
+    uintptr_t *slots = (uintptr_t *)(vt + 8);
+    pipe_think = (think_fn)slots[0x10 / 4];
+    pipe_decf = (decf_fn)slots[0x24 / 4];
+    pipe_final = (final_fn)slots[0x38 / 4];
+    slots[0x10 / 4] = (uintptr_t)&sl_pipe_OnThink;
+    slots[0x24 / 4] = (uintptr_t)&sl_pipe_DecodeFrame;
+    slots[0x38 / 4] = (uintptr_t)&sl_pipe_FinalDecode;
+    vlog("[pipe] vtable %p: OnThink %p DecodeFrame %p FinalDecode %p wrapped, GetFrameData %p", (void *)vt,
+         (void *)pipe_think, (void *)pipe_decf, (void *)pipe_final, (void *)pipe_frame_data);
+}
+
+extern unsigned sl_mono_conds;
+static void pipe_line(void) {
+    static uint32_t t0, t1, ti, d0, dk, dg, f0;
+    static uint64_t tt0, tf0, tg0;
+    uint32_t nt = P.think - t0, nf = P.final - f0;
+    vlog("[pipe] decode thread: OnThink %u ms total, FinalDecode %u ms (avg %u us, max %u us), waits between "
+         "OnThinks %u ms (avg %u us, max %u us)", (unsigned)((P.t_think - tt0) / 1000),
+         (unsigned)((P.t_final - tf0) / 1000), nf ? (unsigned)((P.t_final - tf0) / nf) : 0, P.max_final,
+         (unsigned)((P.t_gap - tg0) / 1000), nt ? (unsigned)((P.t_gap - tg0) / nt) : 0, P.max_gap);
+    tt0 = P.t_think; tf0 = P.t_final; tg0 = P.t_gap; P.max_final = P.max_gap = 0;
+    static struct sl_tw_stats w0;
+    uint32_t nw = sl_tw.n - w0.n;
+    vlog("[pipe] decode thread cond_timedwait: %u calls (%u monotonic, %u timed out), asked avg %u us, took avg %u us, "
+         "max %u us", nw, sl_tw.n_mono - w0.n_mono, sl_tw.n_timeout - w0.n_timeout,
+         nw ? (unsigned)((sl_tw.req_us - w0.req_us) / nw) : 0, nw ? (unsigned)((sl_tw.act_us - w0.act_us) / nw) : 0,
+         sl_tw.max_us);
+    w0 = sl_tw; sl_tw.max_us = 0;
+    static uint64_t td0, lk0;
+    static uint32_t ls0;
+    vlog("[pipe] decode thread: DecodeFrame %u ms (max %u us); blocked in mutex_lock %u times, %u ms (max %u us)",
+         (unsigned)((P.t_decf - td0) / 1000), P.max_decf, pthr_watch_lock_slow - ls0,
+         (unsigned)((pthr_watch_lock_us - lk0) / 1000), pthr_watch_lock_max);
+    td0 = P.t_decf; lk0 = pthr_watch_lock_us; ls0 = pthr_watch_lock_slow; P.max_decf = 0; pthr_watch_lock_max = 0;
+    vlog("[pipe] packets %u (key %u, gap %u) thr 0x%x | OnThink %u (1ms %u, wait %u) thr 0x%x | FinalDecode %u | "
+         "parts %u head %d e0 %u e2 %u d3/4/5 %u/%u/%u x164 %u x40 %u threaded %u | head seq %u id %u ts %u fl 0x%02x "
+         "c %u 10 %u | dqin fails %u, monotonic conds %u",
+         P.decf - d0, P.decf_key - dk, P.decf_gap - dg, (unsigned)P.decf_thr, P.think - t0, P.think_1ms - t1,
+         P.think_inf - ti, (unsigned)P.think_thr, P.final - f0, P.n_part, (int)P.head, P.e0e2 & 0xffff,
+         P.e0e2 >> 16, P.d345 & 0xff, (P.d345 >> 8) & 0xff, P.d345 >> 16, P.x164, P.x40, P.x48, P.h0 & 0xffff,
+         P.h0 >> 16, P.h4, P.h8, P.hc, P.h10, n_dqin_fail, sl_mono_conds);
+    t0 = P.think; t1 = P.think_1ms; ti = P.think_inf; d0 = P.decf; dk = P.decf_key; dg = P.decf_gap; f0 = P.final;
+}
+
 /* Render thread, V.m held: one line of throughput numbers every 5 s while streaming. */
 static void stats_tick_locked(void) {
     static uint64_t t_last;
@@ -793,6 +935,7 @@ static void stats_tick_locked(void) {
         thread_line("render", V.render_thread, &c_r, ms);
         thread_line("decode", V.decode_thread, &c_d, ms);
         thread_line("net rx", sl_net_rx_thread, &c_n, ms);
+        pipe_line();
         V.dec_us_max = 0;
     }
     t_last = t;
@@ -860,6 +1003,63 @@ static void *sl_ANDROID_CreateOverlay(int w, int h) {
     return NULL;
 }
 
+/* ---- timing self-test: how long do bionic-style timed waits really take? ---- */
+extern int sl_pthread_cond_init(void *cond, const long *attr);
+extern int sl_pthread_cond_timedwait(void *cond, void *mutex, struct timespec *abs);
+extern int pthread_mutex_lock_soloader(void *m);
+extern int pthread_mutex_unlock_soloader(void *m);
+extern int pthread_cond_signal_soloader(void *c);
+extern int clock_gettime_soloader(int clk, struct timespec *tp);
+static uint32_t tst_cond, tst_mutex;
+static void ts_add_ms(struct timespec *t, int ms) {
+    t->tv_nsec += (long)ms * 1000000L;
+    while (t->tv_nsec >= 1000000000L) { t->tv_sec++; t->tv_nsec -= 1000000000L; }
+}
+static uint32_t timed_wait_us(int clk, int ms) {
+    struct timespec abs;
+    clock_gettime_soloader(clk, &abs);
+    ts_add_ms(&abs, ms);
+    uint64_t t0 = now_us();
+    pthread_mutex_lock_soloader(&tst_mutex);
+    int r = sl_pthread_cond_timedwait(&tst_cond, &tst_mutex, &abs);
+    pthread_mutex_unlock_soloader(&tst_mutex);
+    uint32_t us = (uint32_t)(now_us() - t0);
+    vlog("[timing] %s cond timedwait %d ms: ret %d after %u us", clk ? "monotonic" : "realtime", ms, r, us);
+    return us;
+}
+static void *tst_signaller(void *arg) {
+    sceKernelDelayThread(5000);
+    pthread_mutex_lock_soloader(&tst_mutex);
+    pthread_cond_signal_soloader(&tst_cond);
+    pthread_mutex_unlock_soloader(&tst_mutex);
+    return NULL;
+}
+static void timing_selftest(void) {
+    struct timespec a, b, n0, n1;
+    struct timeval tv;
+    clock_gettime_soloader(0, &a);
+    clock_gettime_soloader(1, &b);
+    clock_gettime(CLOCK_REALTIME, &n0);
+    gettimeofday(&tv, NULL);
+    sceKernelDelayThread(1500);
+    clock_gettime(CLOCK_REALTIME, &n1);
+    vlog("[timing] bionic realtime %ld.%09ld mono %ld.%09ld | newlib realtime %ld.%09ld then %ld.%09ld (1.5 ms later) "
+         "| gettimeofday %ld.%06ld", (long)a.tv_sec, a.tv_nsec, (long)b.tv_sec, b.tv_nsec, (long)n0.tv_sec, n0.tv_nsec,
+         (long)n1.tv_sec, n1.tv_nsec, (long)tv.tv_sec, (long)tv.tv_usec);
+    long mono_attr = 1;
+    sl_pthread_cond_init(&tst_cond, &mono_attr);
+    timed_wait_us(1, 1);
+    timed_wait_us(1, 20);
+    timed_wait_us(0, 1);
+    timed_wait_us(0, 20);
+    pthread_t th;
+    if (pthread_create(&th, NULL, tst_signaller, NULL) == 0) {
+        uint32_t us = timed_wait_us(1, 2000);
+        vlog("[timing] signal after 5 ms woke a 2 s monotonic wait after %u us", us);
+        pthread_join(th, NULL);
+    }
+}
+
 /* Called by main.c after libmain is loaded. Forces the surface path: the
  * texture path needs GLES2/Vulkan (SDL_GetRendererName must be "opengles2"). */
 void sl_video_patch(so_module *mod) {
@@ -867,6 +1067,8 @@ void sl_video_patch(so_module *mod) {
     if (a) hook_addr(a, (uintptr_t)&sl_BShouldUseVideoSurface);
     uintptr_t o = so_symbol(mod, "_Z21ANDROID_CreateOverlayii");
     if (o) hook_addr(o, (uintptr_t)&sl_ANDROID_CreateOverlay);
+    pipe_patch(mod);
+    timing_selftest();
     so_flush_caches(mod);
     vlog("[video] BShouldUseVideoSurface @ %p, ANDROID_CreateOverlay @ %p hooked", (void *)a, (void *)o);
 }
