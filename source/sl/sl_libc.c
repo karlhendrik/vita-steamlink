@@ -204,17 +204,14 @@ int sl_pthread_cond_timedwait(void *cond, void *mutex, struct timespec *abs) {
     if (us > sl_tw.max_us) sl_tw.max_us = us;
     return r;
 }
+/* Monotonic conds: turn the deadline into a relative wait (pthr.c does the rest). */
+extern int pthread_cond_timedwait_rel_soloader(void *cond, void *mutex, long long rel_ns);
 static int cond_timedwait_conv(void *cond, void *mutex, struct timespec *abs) {
     if (!abs || !pthread_cond_is_monotonic_soloader(cond)) return pthread_cond_timedwait_soloader(cond, mutex, abs);
     struct timespec now_m;
     clock_gettime_soloader(1, &now_m);
-    long long rel = (abs->tv_sec - now_m.tv_sec) * 1000000000LL + (abs->tv_nsec - now_m.tv_nsec);
-    if (rel < 0) rel = 0;
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    long long t = tv.tv_sec * 1000000000LL + tv.tv_usec * 1000LL + rel;
-    struct timespec rt = { .tv_sec = t / 1000000000LL, .tv_nsec = t % 1000000000LL };
-    return pthread_cond_timedwait_soloader(cond, mutex, &rt);
+    long long rel = (long long)(abs->tv_sec - now_m.tv_sec) * 1000000000LL + (abs->tv_nsec - now_m.tv_nsec);
+    return pthread_cond_timedwait_rel_soloader(cond, mutex, rel);
 }
 
 /* getenv: OpenSSL probes ARM crypto extensions with SIGILL traps unless

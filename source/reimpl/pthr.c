@@ -18,6 +18,8 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <time.h>
+#include <errno.h>
 
 #include "utils/utils.h"
 #include "utils/logger.h"
@@ -339,13 +341,46 @@ int pthread_cond_signal_soloader(pthread_cond_t_bionic *cond)
     return c ? pthread_cond_signal(c) : ENOMEM;
 }
 
-int pthread_cond_timedwait_soloader(pthread_cond_t_bionic *cond, pthread_mutex_t_bionic *mutex, struct timespec *abstime)
+/*
+ * Timed waits. pthread-embedded measures an absolute deadline against newlib's
+ * CLOCK_REALTIME (its ftime()), and turns the remaining milliseconds into
+ * microseconds in 32 bits, so a wait longer than ~71 minutes wraps to a random
+ * length. Bionic callers give a deadline on bionic's clocks, so convert the
+ * deadline into a relative wait, cap it at an hour (an early return is a legal
+ * spurious wakeup), and rebuild the deadline on newlib's clock.
+ * pthread-embedded also returns newlib's ETIMEDOUT (116); bionic's is 110, and
+ * libc++ throws on any other non-zero code.
+ */
+#define BIONIC_ETIMEDOUT 110
+#define PTHR_MAX_WAIT_NS (3600LL * 1000000000LL)
+extern int clock_gettime_soloader(int clock_id, struct timespec *tp);
+
+int pthread_cond_timedwait_rel_soloader(pthread_cond_t_bionic *cond, pthread_mutex_t_bionic *mutex, long long rel_ns)
 {
     if (!cond || !mutex) return EINVAL;
     pthread_cond_t *c = pthr_real_cond(cond);
     pthread_mutex_t *m = pthr_real_mutex(mutex);
     if (!c || !m) return ENOMEM;
-    return pthread_cond_timedwait(c, m, abstime);
+    if (rel_ns < 0) rel_ns = 0;
+    bool capped = rel_ns > PTHR_MAX_WAIT_NS;
+    if (capped) rel_ns = PTHR_MAX_WAIT_NS;
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now); /* the clock pthread-embedded's ftime() reads */
+    long long t = (long long)now.tv_sec * 1000000000LL + now.tv_nsec + rel_ns;
+    struct timespec abs = { .tv_sec = (time_t)(t / 1000000000LL), .tv_nsec = (long)(t % 1000000000LL) };
+    int r = pthread_cond_timedwait(c, m, &abs);
+    if (r == ETIMEDOUT) return capped ? 0 : BIONIC_ETIMEDOUT;
+    return r;
+}
+
+/* abstime is on bionic's CLOCK_REALTIME (the default cond clock). */
+int pthread_cond_timedwait_soloader(pthread_cond_t_bionic *cond, pthread_mutex_t_bionic *mutex, struct timespec *abstime)
+{
+    if (!abstime) return pthread_cond_wait_soloader(cond, mutex);
+    struct timespec now;
+    clock_gettime_soloader(0 /* BIONIC_CLOCK_REALTIME */, &now);
+    long long rel = (long long)(abstime->tv_sec - now.tv_sec) * 1000000000LL + (abstime->tv_nsec - now.tv_nsec);
+    return pthread_cond_timedwait_rel_soloader(cond, mutex, rel);
 }
 
 
@@ -484,16 +519,17 @@ int sem_post_soloader (int * uid) {
     return 0;
 }
 
+/* abstime is on bionic's CLOCK_REALTIME. (The old version gave up when the
+ * deadline was still ahead and waited ~forever once it had passed.) */
 int sem_timedwait_soloader (int * uid, const struct timespec * abstime) {
-    uint timeout = 1000;
-    if (sceKernelWaitSema(*uid, 1, &timeout) >= 0)
-        return 0;
-    if (!abstime) return -1;
-    long long now = (long long) current_timestamp_ms() * 1000; // us
-    long long _timeout = abstime->tv_sec * 1000 * 1000 + abstime->tv_nsec / 1000; // us
-    if (_timeout-now >= 0) return -1;
-    uint timeout_real = _timeout - now;
-    if (sceKernelWaitSema(*uid, 1, &timeout_real) < 0)
+    if (!abstime) return sem_wait_soloader(uid);
+    struct timespec now;
+    clock_gettime_soloader(0 /* BIONIC_CLOCK_REALTIME */, &now);
+    long long rel_us = (long long)(abstime->tv_sec - now.tv_sec) * 1000000LL + (abstime->tv_nsec - now.tv_nsec) / 1000;
+    if (rel_us < 0) rel_us = 0;
+    if (rel_us > 0x7fffffffLL) rel_us = 0x7fffffffLL;
+    SceUInt timeout = (SceUInt)rel_us;
+    if (sceKernelWaitSema(*uid, 1, &timeout) < 0)
         return -1;
     return 0;
 }
