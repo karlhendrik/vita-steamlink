@@ -14,6 +14,7 @@
 #include <string.h>
 #include <psp2/kernel/clib.h>
 #include <psp2/kernel/threadmgr.h>
+#include <psp2/kernel/processmgr.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -153,12 +154,19 @@ static pthread_mutex_t *pthr_real_mutex(pthread_mutex_t_bionic *mutex) {
     return (pthread_mutex_t *)v;
 }
 
+/* A cond plus its clock: bionic conds can time out against CLOCK_MONOTONIC
+ * (pthread_condattr_setclock); pthread-embedded only knows realtime. */
+typedef struct {
+    pthread_cond_t c; /* first, so the box and the cond share an address */
+    int monotonic;
+} pthr_cond_box;
+
 static pthread_cond_t *pthr_new_cond(const pthread_condattr_t *attr) {
-    pthread_cond_t *c = calloc(1, sizeof *c);
-    if (!c) return NULL;
-    int ret = pthread_cond_init(c, attr);
-    if (ret != 0) { l_error("cond init failed: %d", ret); free(c); return NULL; }
-    return c;
+    pthr_cond_box *b = calloc(1, sizeof *b);
+    if (!b) return NULL;
+    int ret = pthread_cond_init(&b->c, attr);
+    if (ret != 0) { l_error("cond init failed: %d", ret); free(b); return NULL; }
+    return &b->c;
 }
 
 static pthread_cond_t *pthr_real_cond(pthread_cond_t_bionic *cond) {
@@ -234,11 +242,25 @@ int pthread_mutex_destroy_soloader(pthread_mutex_t_bionic *mutex)
     return ret;
 }
 
+/* Diagnostics: time one watched thread spends blocked in pthread_mutex_lock. */
+SceUID pthr_watch_thread;
+uint64_t pthr_watch_lock_us;
+uint32_t pthr_watch_lock_max, pthr_watch_lock_slow;
+
 int pthread_mutex_lock_soloader(pthread_mutex_t_bionic *mutex)
 {
     if (!mutex) return EINVAL;
     pthread_mutex_t *m = pthr_real_mutex(mutex);
-    return m ? pthread_mutex_lock(m) : ENOMEM;
+    if (!m) return ENOMEM;
+    if (!pthr_watch_thread || sceKernelGetThreadId() != pthr_watch_thread) return pthread_mutex_lock(m);
+    if (pthread_mutex_trylock(m) == 0) return 0;
+    SceUInt64 t0 = sceKernelGetProcessTimeWide();
+    int r = pthread_mutex_lock(m);
+    uint32_t us = (uint32_t)(sceKernelGetProcessTimeWide() - t0);
+    pthr_watch_lock_us += us;
+    pthr_watch_lock_slow++;
+    if (us > pthr_watch_lock_max) pthr_watch_lock_max = us;
+    return r;
 }
 
 int pthread_mutex_trylock_soloader(pthread_mutex_t_bionic *mutex)
@@ -281,6 +303,23 @@ int pthread_cond_init_soloader(pthread_cond_t_bionic *cond,
     if (!c) return ENOMEM;
     __atomic_store_n((uintptr_t *)&cond->real_ptr, (uintptr_t)c, __ATOMIC_RELEASE);
     return 0;
+}
+
+/* Mark a cond's timeouts as CLOCK_MONOTONIC (see sl_pthread_cond_timedwait). */
+int pthread_cond_set_monotonic_soloader(pthread_cond_t_bionic *cond)
+{
+    if (!cond) return EINVAL;
+    pthread_cond_t *c = pthr_real_cond(cond);
+    if (!c) return ENOMEM;
+    ((pthr_cond_box *)c)->monotonic = 1;
+    return 0;
+}
+
+int pthread_cond_is_monotonic_soloader(pthread_cond_t_bionic *cond)
+{
+    if (!cond) return 0;
+    uintptr_t v = __atomic_load_n((uintptr_t *)&cond->real_ptr, __ATOMIC_ACQUIRE);
+    return v != BIONIC_PTHREAD_COND_INITIALIZER && ((pthr_cond_box *)v)->monotonic;
 }
 
 int pthread_cond_destroy_soloader(pthread_cond_t_bionic *cond)

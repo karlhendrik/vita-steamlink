@@ -167,42 +167,45 @@ int sl_pthread_condattr_init(long *a) { *a = 0; return 0; }
 int sl_pthread_condattr_destroy(long *a) { return 0; }
 int sl_pthread_condattr_setclock(long *a, int clk) { if (clk == 1) *a |= 1; else *a &= ~1; return 0; }
 
-#define MONO_MAX 512
-static void *mono_conds[MONO_MAX];
-static int mono_n;
-static pthread_mutex_t mono_lock = PTHREAD_MUTEX_INITIALIZER;
-static int is_mono(void *c) {
-    for (int i = 0; i < mono_n; i++) if (mono_conds[i] == c) return 1;
-    return 0;
-}
-
 extern int pthread_cond_init_soloader(void *cond, const void *attr);
 extern int pthread_cond_destroy_soloader(void *cond);
 extern int pthread_cond_timedwait_soloader(void *cond, void *mutex, struct timespec *abstime);
+extern int pthread_cond_set_monotonic_soloader(void *cond);
+extern int pthread_cond_is_monotonic_soloader(void *cond);
 extern int clock_gettime_soloader(int clk, struct timespec *tp);
 
+/* The clock lives in the cond object itself (pthr.c); a table of monotonic
+ * conds would overflow, as Steam Link makes many of them. */
+unsigned sl_mono_conds; /* how many were made, for the log */
 int sl_pthread_cond_init(void *cond, const long *attr) {
     int r = pthread_cond_init_soloader(cond, NULL);
-    if (attr && (*attr & 1)) {
-        pthread_mutex_lock(&mono_lock);
-        if (!is_mono(cond) && mono_n < MONO_MAX) mono_conds[mono_n++] = cond;
-        pthread_mutex_unlock(&mono_lock);
-    }
+    if (r == 0 && attr && (*attr & 1)) { pthread_cond_set_monotonic_soloader(cond); sl_mono_conds++; }
     return r;
 }
-int sl_pthread_cond_destroy(void *cond) {
-    pthread_mutex_lock(&mono_lock);
-    for (int i = 0; i < mono_n; i++)
-        if (mono_conds[i] == cond) { mono_conds[i] = mono_conds[--mono_n]; break; }
-    pthread_mutex_unlock(&mono_lock);
-    return pthread_cond_destroy_soloader(cond);
-}
+int sl_pthread_cond_destroy(void *cond) { return pthread_cond_destroy_soloader(cond); }
+/* Timed-wait stats for one watched thread (sl_video sets sl_tw_thread to the decode thread). */
+SceUID sl_tw_thread;
+struct sl_tw_stats { uint32_t n, n_mono, n_timeout, max_us; uint64_t req_us, act_us; } sl_tw;
+static int cond_timedwait_conv(void *cond, void *mutex, struct timespec *abs);
 int sl_pthread_cond_timedwait(void *cond, void *mutex, struct timespec *abs) {
-    int mono;
-    pthread_mutex_lock(&mono_lock);
-    mono = is_mono(cond);
-    pthread_mutex_unlock(&mono_lock);
-    if (!mono || !abs) return pthread_cond_timedwait_soloader(cond, mutex, abs);
+    if (!sl_tw_thread || sceKernelGetThreadId() != sl_tw_thread || !abs) return cond_timedwait_conv(cond, mutex, abs);
+    int mono = pthread_cond_is_monotonic_soloader(cond);
+    struct timespec now;
+    clock_gettime_soloader(mono ? 1 : 0, &now);
+    long long req = (abs->tv_sec - now.tv_sec) * 1000000LL + (abs->tv_nsec - now.tv_nsec) / 1000;
+    SceUInt64 t0 = sceKernelGetProcessTimeWide();
+    int r = cond_timedwait_conv(cond, mutex, abs);
+    uint32_t us = (uint32_t)(sceKernelGetProcessTimeWide() - t0);
+    sl_tw.n++;
+    if (mono) sl_tw.n_mono++;
+    if (r != 0) sl_tw.n_timeout++;
+    sl_tw.req_us += req > 0 ? (uint64_t)req : 0;
+    sl_tw.act_us += us;
+    if (us > sl_tw.max_us) sl_tw.max_us = us;
+    return r;
+}
+static int cond_timedwait_conv(void *cond, void *mutex, struct timespec *abs) {
+    if (!abs || !pthread_cond_is_monotonic_soloader(cond)) return pthread_cond_timedwait_soloader(cond, mutex, abs);
     struct timespec now_m;
     clock_gettime_soloader(1, &now_m);
     long long rel = (abs->tv_sec - now_m.tv_sec) * 1000000000LL + (abs->tv_nsec - now_m.tv_nsec);
@@ -227,11 +230,32 @@ char *sl_getenv(const char *name) {
 
 /* exit/abort with a log line so we can see who ends the process */
 extern void abort_soloader(void);
-void sl_exit(int c) { sl_logf("[sl] exit(%d) from %p\n", c, __builtin_return_address(0)); exit(c); }
-void sl_abort(void) { sl_logf("[sl] abort() from %p\n", __builtin_return_address(0)); abort_soloader(); }
+extern void sl_log_flush(void);
+void sl_exit(int c) { sl_logf("[sl] exit(%d) from %p\n", c, __builtin_return_address(0)); sl_log_flush(); exit(c); }
+void sl_abort(void) { sl_logf("[sl] abort() from %p\n", __builtin_return_address(0)); sl_log_flush(); abort_soloader(); }
 
 /* SDL log output -> log.txt */
+/* libmain logs one "Marking frame N complete with status ..." line per frame it
+ * gives up on (hundreds per keyframe reset); fold runs of them into one line. */
 void sl_sdl_log_cb(void *ud, int category, int priority, const char *msg) {
+    static unsigned marked, first, last;
+    static char status[48];
+    unsigned id;
+    char st[48];
+    if (sscanf(msg, "Marking frame %u complete with status %47s", &id, st) == 2) {
+        if (marked && !strcmp(st, status) && id == last + 1) { last = id; marked++; return; }
+        if (marked) sl_logf("[SDL %d/%d] Marked frames %u-%u (%u) complete with status %s\n", category, priority,
+                            first, last, marked, status);
+        strcpy(status, st);
+        first = last = id;
+        marked = 1;
+        return;
+    }
+    if (marked) {
+        sl_logf("[SDL %d/%d] Marked frames %u-%u (%u) complete with status %s\n", category, priority, first, last,
+                marked, status);
+        marked = 0;
+    }
     sl_logf("[SDL %d/%d] %s\n", category, priority, msg);
 }
 
