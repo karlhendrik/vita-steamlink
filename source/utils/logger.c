@@ -9,6 +9,8 @@
 
 #include <psp2/kernel/clib.h>
 #include <psp2/kernel/threadmgr.h>
+#include <psp2/io/fcntl.h>
+#include <psp2/io/stat.h>
 
 #include <stdbool.h>
 #include <stdatomic.h>
@@ -31,20 +33,90 @@ static char buffer_a[2048];
 // Buffer B is used to compile the final log using the updated format string.
 static char buffer_b[2048];
 
-#include <psp2/io/fcntl.h>
-#include <psp2/io/stat.h>
-/* Steam Link Vita: mirror every log line to a file readable over FTP. */
+/* Steam Link Vita: mirror every log line to a file readable over FTP.
+ * Writing to ux0: costs milliseconds per sceIoWrite, and libmain logs from its
+ * decode thread (one line per dropped frame), so a log call must never touch
+ * the file. Lines go into a memory buffer; a low-priority thread writes it out
+ * every 200 ms (or at once from sl_log_flush, e.g. before exit). */
+#define SL_LOGBUF (128 * 1024)
+static char sl_lb[2][SL_LOGBUF];
+static int sl_lb_cur, sl_lb_len;
+static unsigned sl_lb_dropped;
+static SceKernelLwMutexWork sl_lb_mtx;  /* guards the buffers */
+static SceKernelLwMutexWork sl_lb_wmtx; /* serializes file writes */
+static atomic_int sl_lb_state;          /* 0 none, 1 initializing, 2 ready */
 static SceUID sl_log_fd = -1;
-void sl_log_file(const char *line) {
-    if (sl_log_fd < 0) {
-        sceIoMkdir("ux0:data/steamlink", 0777);
-        sl_log_fd = sceIoOpen("ux0:data/steamlink/log.txt", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
-        if (sl_log_fd < 0) return;
+
+static void sl_log_write_out(void) {
+    sceKernelLockLwMutex(&sl_lb_wmtx, 1, NULL);
+    sceKernelLockLwMutex(&sl_lb_mtx, 1, NULL);
+    int idx = sl_lb_cur, len = sl_lb_len;
+    unsigned dropped = sl_lb_dropped;
+    sl_lb_cur ^= 1;
+    sl_lb_len = 0;
+    sl_lb_dropped = 0;
+    sceKernelUnlockLwMutex(&sl_lb_mtx, 1);
+    if (len > 0 || dropped) {
+        if (sl_log_fd < 0) {
+            sceIoMkdir("ux0:data/steamlink", 0777);
+            sl_log_fd = sceIoOpen("ux0:data/steamlink/log.txt", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+        }
+        if (sl_log_fd >= 0) {
+            if (len > 0) sceIoWrite(sl_log_fd, sl_lb[idx], len);
+            if (dropped) {
+                char m[64];
+                int n = sceClibSnprintf(m, sizeof m, "[log] %u lines dropped (buffer full)\n", dropped);
+                sceIoWrite(sl_log_fd, m, n);
+            }
+        }
     }
-    sceIoWrite(sl_log_fd, line, sceClibStrnlen(line, 4096));
+    sceKernelUnlockLwMutex(&sl_lb_wmtx, 1);
 }
+
+static int sl_log_thread(SceSize args, void *argp) {
+    for (;;) {
+        sceKernelDelayThread(200 * 1000);
+        sl_log_write_out();
+    }
+    return 0;
+}
+
+static int sl_log_init(void) {
+    int st = atomic_load(&sl_lb_state);
+    if (st == 2) return 1;
+    int expect = 0;
+    if (atomic_compare_exchange_strong(&sl_lb_state, &expect, 1)) {
+        sceKernelCreateLwMutex(&sl_lb_mtx, "log_buf", 0, 0, NULL);
+        sceKernelCreateLwMutex(&sl_lb_wmtx, "log_write", 0, 0, NULL);
+        atomic_store(&sl_lb_state, 2);
+        SceUID t = sceKernelCreateThread("log_writer", sl_log_thread, 0x10000100 + 40, 0x4000, 0, 0, NULL);
+        if (t >= 0) sceKernelStartThread(t, 0, NULL);
+        return 1;
+    }
+    while (atomic_load(&sl_lb_state) != 2) sceKernelDelayThread(100);
+    return 1;
+}
+
+void sl_log_file(const char *line) {
+    sl_log_init();
+    int n = sceClibStrnlen(line, 4096);
+    sceKernelLockLwMutex(&sl_lb_mtx, 1, NULL);
+    if (sl_lb_len + n <= SL_LOGBUF) {
+        sceClibMemcpy(sl_lb[sl_lb_cur] + sl_lb_len, line, n);
+        sl_lb_len += n;
+    } else {
+        sl_lb_dropped++;
+    }
+    sceKernelUnlockLwMutex(&sl_lb_mtx, 1);
+}
+
+/* Write everything buffered so far (call before exiting). */
+void sl_log_flush(void) {
+    if (atomic_load(&sl_lb_state) == 2) sl_log_write_out();
+}
+
 void sl_logf(const char *fmt, ...) {
-    static char b[1024];
+    char b[1024];
     va_list ap; va_start(ap, fmt);
     sceClibVsnprintf(b, sizeof b, fmt, ap);
     va_end(ap);

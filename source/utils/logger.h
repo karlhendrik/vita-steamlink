@@ -44,6 +44,7 @@ extern "C" {
 
 void sl_logf(const char *fmt, ...);
 void sl_log_file(const char *line);
+void sl_log_flush(void);
 void _log_print(int t, const char* fmt, ...)
                 __attribute__ ((format (printf, 2, 3)));
 
