@@ -123,6 +123,10 @@ static struct {
     int map[P_COUNT];
     int rear[4], front[4];
     int rear_enabled;
+    int rear_strict;         /* corners only, dead middle/edges, minimum hold */
+    float rear_corner;       /* strict: corner zone size, fraction of each axis */
+    float rear_edge;         /* strict: dead margin along the panel edges */
+    int rear_hold_ms;        /* strict: contact time before a press counts */
     float front_corner;      /* fraction of screen width */
     int touchpad;            /* 0 off, 1 rear, 2 front */
     int gyro;
@@ -156,6 +160,14 @@ static const char default_controls[] =
     "rear_tr = righttrigger\n"
     "rear_bl = leftstick\n"
     "rear_br = rightstick\n"
+    "# Strict rear touch (rear_strict = 0: whole quadrants, instant): only the\n"
+    "# corners count (rear_corner % of width/height), the middle and a rim of\n"
+    "# rear_edge % are dead, and a finger must stay rear_hold_ms ms in the corner\n"
+    "# it landed in. A finger that lands outside a corner or slides out is ignored.\n"
+    "rear_strict = 1\n"
+    "rear_corner = 30\n"
+    "rear_edge = 3\n"
+    "rear_hold_ms = 50\n"
     "\n"
     "# Front touch corners (square, size in % of screen width). Touches in a\n"
     "# mapped corner are kept from Steam Link; elsewhere the screen works as usual.\n"
@@ -274,6 +286,10 @@ static void apply_line(char *line) {
             if (strcasecmp(k + 4, phys[p].name) == 0) { cfg.map[p] = parse_target(v); return; }
     } else if (!strcasecmp(k, "type")) set_type(v);
     else if (!strcasecmp(k, "rear_touch")) cfg.rear_enabled = atoi(v);
+    else if (!strcasecmp(k, "rear_strict")) cfg.rear_strict = atoi(v);
+    else if (!strcasecmp(k, "rear_corner")) cfg.rear_corner = SDL_clamp(atoi(v), 5, 50) / 100.0f;
+    else if (!strcasecmp(k, "rear_edge")) cfg.rear_edge = SDL_clamp(atoi(v), 0, 20) / 100.0f;
+    else if (!strcasecmp(k, "rear_hold_ms")) cfg.rear_hold_ms = SDL_clamp(atoi(v), 0, 500);
     else if (!strcasecmp(k, "front_corner")) cfg.front_corner = SDL_clamp(atoi(v), 1, 50) / 100.0f;
     else if (!strcasecmp(k, "touchpad")) cfg.touchpad = !strcasecmp(v, "rear") ? 1 : !strcasecmp(v, "front") ? 2 : 0;
     else if (!strcasecmp(k, "gyro")) cfg.gyro = atoi(v);
@@ -307,6 +323,10 @@ static void load_config(void) {
     cfg.rear[Z_TL] = T_LT; cfg.rear[Z_TR] = T_RT;
     cfg.rear[Z_BL] = SDL_GAMEPAD_BUTTON_LEFT_STICK; cfg.rear[Z_BR] = SDL_GAMEPAD_BUTTON_RIGHT_STICK;
     cfg.rear_enabled = 1;
+    cfg.rear_strict = 1;
+    cfg.rear_corner = 0.30f;
+    cfg.rear_edge = 0.03f;
+    cfg.rear_hold_ms = 50;
     cfg.front_corner = 0.12f;
     cfg.accel_sign = 1.0f;
     cfg.combo_ms = 60;
@@ -385,6 +405,42 @@ static int front_zone(float x, float y) {
     else if (x > 1 - cx && y > 1 - cy) z = Z_BR;
     return (z >= 0 && cfg.front[z] != T_NONE) ? z : -1;
 }
+/* Rear zone of a normalized point: quadrants, or in strict mode only the
+ * corners inside the dead rim (-1 elsewhere). */
+static int rear_zone(float x, float y) {
+    if (!cfg.rear_strict) return (y < 0.5f ? Z_TL : Z_BL) + (x < 0.5f ? 0 : 1);
+    float e = cfg.rear_edge, c = cfg.rear_corner;
+    if (x < e || x > 1 - e || y < e || y > 1 - e) return -1;
+    int left = x < c, right = x > 1 - c, top = y < c, bottom = y > 1 - c;
+    if (!(left || right) || !(top || bottom)) return -1;
+    return (top ? Z_TL : Z_BL) + (left ? 0 : 1);
+}
+
+/* Strict mode: each finger (by report id) keeps the zone it landed in and its
+ * touch-down time; it presses only while still in that zone after rear_hold_ms. */
+static struct { int used, id, zone, seen; Uint64 t0; } rear_f[8];
+static Uint32 rear_buttons(const SceTouchData *td, Uint64 now_ms) {
+    Uint32 out = 0;
+    for (int k = 0; k < 8; k++) rear_f[k].seen = 0;
+    for (unsigned i = 0; i < td->reportNum && i < 8; i++) {
+        int z = rear_zone(norm_x(1, td->report[i].x), norm_y(1, td->report[i].y));
+        if (!cfg.rear_strict) { if (z >= 0 && cfg.rear[z] != T_NONE) out |= BIT(cfg.rear[z]); continue; }
+        int id = td->report[i].id, k = -1;
+        for (int j = 0; j < 8; j++) if (rear_f[j].used && rear_f[j].id == id) { k = j; break; }
+        if (k < 0) {
+            for (int j = 0; j < 8; j++) if (!rear_f[j].used) { k = j; break; }
+            if (k < 0) continue;
+            rear_f[k].used = 1; rear_f[k].id = id; rear_f[k].zone = z; rear_f[k].t0 = now_ms;
+        }
+        rear_f[k].seen = 1;
+        if (rear_f[k].zone >= 0 && z != rear_f[k].zone) rear_f[k].zone = -1; /* slid out: dead until lifted */
+        z = rear_f[k].zone;
+        if (z >= 0 && cfg.rear[z] != T_NONE && now_ms - rear_f[k].t0 >= (Uint64)cfg.rear_hold_ms) out |= BIT(cfg.rear[z]);
+    }
+    for (int k = 0; k < 8; k++) if (!rear_f[k].seen) rear_f[k].used = 0;
+    return out;
+}
+
 static int any_front_zone(void) {
     for (int z = 0; z < 4; z++) if (cfg.front[z] != T_NONE) return 1;
     return 0;
@@ -539,12 +595,7 @@ static int poll_once(void) {
     if (cfg.rear_enabled || cfg.touchpad == 1) {
         if (sceTouchPeek(SCE_TOUCH_PORT_BACK, &td, 1) >= 0) {
             dbg_rear_n = td.reportNum;
-            if (cfg.rear_enabled)
-                for (unsigned i = 0; i < td.reportNum && i < 8; i++) {
-                    float x = norm_x(1, td.report[i].x), y = norm_y(1, td.report[i].y);
-                    int z = (y < 0.5f ? Z_TL : Z_BL) + (x < 0.5f ? 0 : 1);
-                    if (cfg.rear[z] != T_NONE) out |= BIT(cfg.rear[z]);
-                }
+            if (cfg.rear_enabled) out |= rear_buttons(&td, now);
             if (cfg.touchpad == 1) {
                 tp_on = 1;
                 for (int f = 0; f < 2 && f < (int)td.reportNum; f++) {
@@ -675,6 +726,9 @@ static void *input_thread_fn(void *arg) {
     (void)arg;
     sceKernelChangeThreadPriority(0, INPUT_THREAD_PRIORITY);
     ilog("[input] input thread: %d Hz, priority %d\n", cfg.poll_hz, sceKernelGetThreadCurrentPriority());
+    ilog("[input] rear touch: %s, %s (corner %d%%, edge %d%%, hold %d ms)\n", cfg.rear_enabled ? "on" : "off",
+         cfg.rear_strict ? "strict corners" : "quadrants", (int)(cfg.rear_corner * 100 + 0.5f),
+         (int)(cfg.rear_edge * 100 + 0.5f), cfg.rear_hold_ms);
     Uint64 period = 1000000 / (Uint64)cfg.poll_hz;
     Uint64 next = now_us();
     st.window_start_us = next;
