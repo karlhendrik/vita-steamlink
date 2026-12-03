@@ -110,6 +110,35 @@ typedef struct AMediaCodec {
 
 typedef struct { int32_t offset, size; int64_t presentationTimeUs; uint32_t flags; } AMediaCodecBufferInfo;
 
+/* The firmware's "Internal" sceAvcdec entry points. Not in the SDK headers; the stub libraries
+ * carry the NIDs. VitaRPS5 (vita-psremote 8ff3900) measured them on a PCH-1104 at 960x540: a
+ * picture comes back after 2 frames instead of 4 on the public path. Sequence from VitaIPTV
+ * tsplayer.c / OpenNOW-vita / wiliwili: SetConfigInternal(2), decode mode 0x80,
+ * QueryMemSizeInternal, codec memory in CDRAM handed to the codec engine,
+ * InitLibraryWithUnmapMemInternal. --sl-video-public-decoder turns it off. */
+typedef struct { SceUInt32 memSize; } SlVideodecMemInfo;
+typedef struct { SceAvcdecBuf memBuf; SceUID memBufUid; SceUIntVAddr vaContext; SceUInt32 contextSize; } SlVideodecCtrl;
+extern SceInt32 sceVideodecSetConfigInternal(SceVideodecType codec, SceInt32 config);
+extern SceInt32 sceAvcdecSetDecodeMode(SceVideodecType codec, SceInt32 mode);
+extern SceInt32 sceVideodecQueryMemSizeInternal(SceVideodecType codec, const SceVideodecQueryInitInfo *init,
+                                                SlVideodecMemInfo *mem);
+extern SceInt32 sceVideodecInitLibraryWithUnmapMemInternal(SceVideodecType codec, SlVideodecCtrl *ctrl,
+                                                           const SceVideodecQueryInitInfo *init);
+extern SceInt32 sceAvcdecQueryDecoderMemSizeInternal(SceVideodecType codec, const SceAvcdecQueryDecoderInfo *q,
+                                                     SceAvcdecDecoderInfo *qi);
+extern SceInt32 sceAvcdecCreateDecoderInternal(SceVideodecType codec, SceAvcdecCtrl *d,
+                                               const SceAvcdecQueryDecoderInfo *q);
+extern SceInt32 sceAvcdecDecodeAuInternal(SceAvcdecCtrl *d, SceAvcdecAu *au, SceInt32 *pic);
+extern SceInt32 sceAvcdecDecodeGetPictureWithWorkPictureInternal(SceAvcdecCtrl *d, SceAvcdecArrayPicture *pics,
+                                                                 SceAvcdecArrayPicture *work, SceInt32 *pic);
+extern SceUID sceCodecEngineOpenUnmapMemBlock(void *base, SceUInt32 size);
+extern SceInt32 sceCodecEngineCloseUnmapMemBlock(SceUID uid);
+extern SceUIntVAddr sceCodecEngineAllocMemoryFromUnmapMemBlock(SceUID uid, SceUInt32 size, SceUInt32 align);
+extern SceInt32 sceCodecEngineFreeMemoryFromUnmapMemBlock(SceUID uid, SceUIntVAddr va);
+#define AVCDEC_ERROR_ES_BUFFER_FULL 0x8062000Au
+#define AVCDEC_ERROR_INVALID_STREAM 0x8062000Du
+#define INTERNAL_DRAIN_MAX 4
+
 static struct {
     pthread_mutex_t m;
     AMediaCodec *owner;       /* codec that owns the hw decoder */
@@ -165,7 +194,15 @@ static struct {
     uint32_t lat_n, lat_dec_max, lat_wait_max, lat_pres_max, lat_tot_max;
     uint64_t lat_dec, lat_wait, lat_pres, lat_tot;
     uint32_t lag_n, lag_sum, lag_max;        /* decoder output lag: AUs in - picture's AU */
-} V = { .m = PTHREAD_MUTEX_INITIALIZER, .shown = -1, .frame_uid = -1, .scratch_uid = -1, .copy_uid = -1 };
+    /* Internal entry points */
+    int public_dec;           /* --sl-video-public-decoder: never take the Internal path */
+    int internal;             /* the library (and decoder) use the Internal entry points */
+    int internal_set;         /* SetConfigInternal/SetDecodeMode done (process-wide, no reset) */
+    SceInt32 ipic;            /* the int both Internal decode calls share */
+    SceUID ilib_uid, ilib_unmap; SceUIntVAddr ilib_ctx;
+    uint32_t n_drained, n_esfull, n_ierr;
+} V = { .m = PTHREAD_MUTEX_INITIALIZER, .shown = -1, .frame_uid = -1, .scratch_uid = -1, .copy_uid = -1,
+        .ilib_uid = -1, .ilib_unmap = -1 };
 
 static int force_rgba, force_copy;
 
@@ -211,11 +248,57 @@ static void dec_close(void) {
     if (V.dec_open) sceAvcdecDeleteDecoder(&V.ctrl);
     V.dec_open = 0;
 }
+static void ilib_free(void) {
+    if (V.ilib_ctx) sceCodecEngineFreeMemoryFromUnmapMemBlock(V.ilib_unmap, V.ilib_ctx);
+    V.ilib_ctx = 0;
+    if (V.ilib_unmap > 0) sceCodecEngineCloseUnmapMemBlock(V.ilib_unmap);
+    V.ilib_unmap = -1;
+    phy_free(&V.ilib_uid);
+}
 static void lib_term(void) {
     dec_close();
     phy_free(&V.frame_uid);
     if (V.lib_inited) sceVideodecTermLibrary(SCE_VIDEODEC_TYPE_HW_AVCDEC);
     V.lib_inited = 0;
+    ilib_free();
+}
+/* Internal library init. Returns 0 or <0; on failure nothing stays allocated. */
+static int lib_init_internal(int aw, int ah) {
+    if (!V.internal_set) {
+        int a = sceVideodecSetConfigInternal(SCE_VIDEODEC_TYPE_HW_AVCDEC, 2);
+        int b = sceAvcdecSetDecodeMode(SCE_VIDEODEC_TYPE_HW_AVCDEC, 0x80);
+        vlog("[video] internal: SetConfigInternal(2) 0x%08x, SetDecodeMode(0x80) 0x%08x", a, b);
+        V.internal_set = 1;
+    }
+    SceVideodecQueryInitInfo init;
+    memset(&init, 0, sizeof init);
+    init.hwAvc.size = sizeof init.hwAvc;
+    init.hwAvc.horizontal = aw; init.hwAvc.vertical = ah;
+    init.hwAvc.numOfRefFrames = 5; init.hwAvc.numOfStreams = 1;
+    SlVideodecMemInfo mi = { 0 };
+    int r = sceVideodecQueryMemSizeInternal(SCE_VIDEODEC_TYPE_HW_AVCDEC, &init, &mi);
+    if (r >= 0 && (int)mi.memSize <= 0) r = -1;
+    if (r < 0) { vlog("[video] internal: QueryMemSizeInternal 0x%08x", r); return r; }
+    uint32_t block = ALIGN(mi.memSize, 1024 * 1024);
+    SceKernelAllocMemBlockOpt opt = { .size = sizeof opt, .attr = 4, .alignment = 1024 * 1024 };
+    V.ilib_uid = sceKernelAllocMemBlock("sl_videodec", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, block, &opt);
+    if (V.ilib_uid < 0) { r = V.ilib_uid; V.ilib_uid = -1; vlog("[video] internal: CDRAM %u KB 0x%08x", block / 1024, r); return r; }
+    void *base = NULL;
+    sceKernelGetMemBlockBase(V.ilib_uid, &base);
+    V.ilib_unmap = sceCodecEngineOpenUnmapMemBlock(base, block);
+    if (V.ilib_unmap <= 0) { r = V.ilib_unmap < 0 ? V.ilib_unmap : -1; V.ilib_unmap = -1; ilib_free();
+        vlog("[video] internal: OpenUnmapMemBlock 0x%08x", r); return r; }
+    V.ilib_ctx = sceCodecEngineAllocMemoryFromUnmapMemBlock(V.ilib_unmap, mi.memSize, 256 * 1024);
+    if ((int)V.ilib_ctx <= 0) { r = (int)V.ilib_ctx < 0 ? (int)V.ilib_ctx : -1; V.ilib_ctx = 0; ilib_free();
+        vlog("[video] internal: AllocMemoryFromUnmapMemBlock 0x%08x", r); return r; }
+    SlVideodecCtrl lc;
+    memset(&lc, 0, sizeof lc);
+    lc.vaContext = V.ilib_ctx;
+    lc.contextSize = mi.memSize;
+    r = sceVideodecInitLibraryWithUnmapMemInternal(SCE_VIDEODEC_TYPE_HW_AVCDEC, &lc, &init);
+    if (r < 0) { ilib_free(); vlog("[video] internal: InitLibraryWithUnmapMemInternal 0x%08x", r); return r; }
+    vlog("[video] internal: library %dx%d ctx %u KB", aw, ah, mi.memSize / 1024);
+    return 0;
 }
 static int dec_open(int w, int h) {
     static int module_loaded;
@@ -228,16 +311,26 @@ static int dec_open(int w, int h) {
     if (V.lib_inited && (aw > V.lib_w || ah > V.lib_h)) lib_term();
     dec_close();
     if (!V.lib_inited) {
-        SceVideodecQueryInitInfoHwAvcdec init = { .size = sizeof init, .horizontal = aw, .vertical = ah,
-                                                  .numOfRefFrames = 5, .numOfStreams = 1 };
-        int r = sceVideodecInitLibrary(SCE_VIDEODEC_TYPE_HW_AVCDEC, &init);
-        if (r < 0) { vlog("[video] sceVideodecInitLibrary(%dx%d) 0x%08x", aw, ah, r); return r; }
+        int r = -1;
+        V.internal = 0;
+        if (!V.public_dec) {
+            r = lib_init_internal(aw, ah);
+            if (r >= 0) V.internal = 1;
+            else vlog("[video] internal path failed, using the public entry points");
+        }
+        if (r < 0) {
+            SceVideodecQueryInitInfoHwAvcdec init = { .size = sizeof init, .horizontal = aw, .vertical = ah,
+                                                      .numOfRefFrames = 5, .numOfStreams = 1 };
+            r = sceVideodecInitLibrary(SCE_VIDEODEC_TYPE_HW_AVCDEC, &init);
+            if (r < 0) { vlog("[video] sceVideodecInitLibrary(%dx%d) 0x%08x", aw, ah, r); return r; }
+        }
         V.lib_inited = 1; V.lib_w = aw; V.lib_h = ah;
     }
     SceAvcdecQueryDecoderInfo q = { .horizontal = V.lib_w, .vertical = V.lib_h, .numOfRefFrames = 5 };
     SceAvcdecDecoderInfo qi = { 0 };
-    int r = sceAvcdecQueryDecoderMemSize(SCE_VIDEODEC_TYPE_HW_AVCDEC, &q, &qi);
-    if (r < 0) { vlog("[video] sceAvcdecQueryDecoderMemSize 0x%08x", r); return r; }
+    int r = V.internal ? sceAvcdecQueryDecoderMemSizeInternal(SCE_VIDEODEC_TYPE_HW_AVCDEC, &q, &qi)
+                       : sceAvcdecQueryDecoderMemSize(SCE_VIDEODEC_TYPE_HW_AVCDEC, &q, &qi);
+    if (r < 0) { vlog("[video] sceAvcdecQueryDecoderMemSize%s 0x%08x", V.internal ? "Internal" : "", r); return r; }
     if (V.frame_uid < 0 || V.frame_size < qi.frameMemSize) {
         phy_free(&V.frame_uid);
         void *p = phy_alloc("sl_avcdec", qi.frameMemSize, &V.frame_uid, &V.frame_size);
@@ -246,12 +339,14 @@ static int dec_open(int w, int h) {
     }
     V.ctrl.handle = 0;
     V.ctrl.frameBuf.size = V.frame_size;
-    r = sceAvcdecCreateDecoder(SCE_VIDEODEC_TYPE_HW_AVCDEC, &V.ctrl, &q);
-    if (r < 0) { vlog("[video] sceAvcdecCreateDecoder 0x%08x", r); return r; }
+    V.ipic = 0;
+    r = V.internal ? sceAvcdecCreateDecoderInternal(SCE_VIDEODEC_TYPE_HW_AVCDEC, &V.ctrl, &q)
+                   : sceAvcdecCreateDecoder(SCE_VIDEODEC_TYPE_HW_AVCDEC, &V.ctrl, &q);
+    if (r < 0) { vlog("[video] sceAvcdecCreateDecoder%s 0x%08x", V.internal ? "Internal" : "", r); return r; }
     V.dec_open = 1;
     V.aw = aw; V.ah = ah;
-    vlog("[video] decoder open %dx%d (coded %dx%d, lib %dx%d, framemem %u KB)", w, h, aw, ah,
-         V.lib_w, V.lib_h, qi.frameMemSize / 1024);
+    vlog("[video] decoder open %dx%d (coded %dx%d, lib %dx%d, framemem %u KB, %s entry points)", w, h, aw, ah,
+         V.lib_w, V.lib_h, qi.frameMemSize / 1024, V.internal ? "internal" : "public");
     return 0;
 }
 
@@ -337,6 +432,12 @@ int sl_AMediaCodec_start(AMediaCodec *c) {
     V.rgba = force_rgba || V.rgba;
     V.copy_mode = force_copy || V.copy_mode;
     int r = dec_open(c->cfg_w, c->cfg_h);
+    if (r < 0 && V.internal) {
+        vlog("[video] internal decoder failed (0x%08x), retrying on the public entry points", r);
+        lib_term();
+        V.public_dec = 1;
+        r = dec_open(c->cfg_w, c->cfg_h);
+    }
     if (r == 0) r = ensure_scratch();
     if (r == 0) r = ensure_copy_bufs();   /* also the fallback before textures exist */
     if (r < 0) { lib_term(); pthread_mutex_unlock(&V.m); return -10000; }
@@ -587,6 +688,58 @@ static void log_picture(const struct SceAvcdecPicture *p) {
          p->info.pts.upper, p->info.pts.lower, p->info.matrixCoefficients, p->info.videoFullRangeFlag);
 }
 
+/* Internal path: take the ready picture out (numOfOutput stays 0 while none is ready). */
+static int internal_get(SceAvcdecArrayPicture *ap) {
+    static struct SceAvcdecPicture work_pic;
+    static struct SceAvcdecPicture *work_pp[1];
+    static SceAvcdecArrayPicture work;
+    memset(&work_pic, 0, sizeof work_pic);
+    work_pp[0] = &work_pic;
+    work.numOfOutput = 0; work.numOfElm = 0; work.pPicture = work_pp;
+    ap->numOfOutput = 0;
+    return sceAvcdecDecodeGetPictureWithWorkPictureInternal(&V.ctrl, ap, &work, &V.ipic);
+}
+/* Every ready picture, newest wins (one target per call); older ones are dropped, as a picture
+ * left inside would raise the hold for good (VitaRPS5 #473). The picture's info.pts is the newest. */
+static int internal_collect(SceAvcdecArrayPicture *ap) {
+    int r = internal_get(ap);
+    if (r < 0 || ap->numOfOutput != 1) return r < 0 ? r : 0;
+    struct SceAvcdecPicture *pic = ap->pPicture[0];
+    SceVideodecTimeStamp newest = pic->info.pts;
+    for (int i = 0; i < INTERNAL_DRAIN_MAX; i++) {
+        r = internal_get(ap);
+        if (r < 0) return r;
+        if (ap->numOfOutput != 1) break;
+        newest = pic->info.pts;
+        V.n_drained++;
+    }
+    ap->numOfOutput = 1;
+    pic->info.pts = newest;
+    return 1;
+}
+/* Feed one AU, then collect. ES buffer full: an empty AU lets pictures out, they are taken,
+ * then the AU goes in again. "Invalid stream" counts as fed (seen on units that decode fine). */
+static int decode_internal(SceAvcdecAu *au, SceAvcdecArrayPicture *ap) {
+    int pulled = 0;
+    int ra = sceAvcdecDecodeAuInternal(&V.ctrl, au, &V.ipic);
+    if ((unsigned)ra == AVCDEC_ERROR_ES_BUFFER_FULL) {
+        V.n_esfull++;
+        SceAvcdecAu empty = *au;
+        empty.es.pBuf = NULL; empty.es.size = 0;
+        sceAvcdecDecodeAuInternal(&V.ctrl, &empty, &V.ipic);
+        int rg = internal_collect(ap);
+        if (rg < 0) return rg;
+        pulled = 1;
+        ra = sceAvcdecDecodeAuInternal(&V.ctrl, au, &V.ipic);
+    }
+    if (ra < 0 && (unsigned)ra != AVCDEC_ERROR_INVALID_STREAM) {
+        V.n_ierr++;
+        return pulled && ap->numOfOutput == 1 ? 1 : ra;
+    }
+    if (pulled) return ap->numOfOutput == 1 ? 1 : 0;
+    return internal_collect(ap);
+}
+
 /* One sceAvcdecDecode into dst. Returns <0 on error, else number of pictures (0/1). */
 static int decode_into(const uint8_t *au_buf, size_t au_len, uint32_t seq, uint8_t *dst,
                        struct SceAvcdecPicture *pic) {
@@ -606,6 +759,7 @@ static int decode_into(const uint8_t *au_buf, size_t au_len, uint32_t seq, uint8
     pic->frame.opt.rgba.alpha = 0xFF;
     pic->frame.pPicture[0] = dst;
     pic->frame.pPicture[1] = V.rgba ? NULL : dst + V.aw * V.ah;
+    if (V.internal) return decode_internal(&au, &ap);
     int r = sceAvcdecDecode(&V.ctrl, &au, &ap);
     if (r < 0) return r;
     return ap.numOfOutput;
@@ -1241,8 +1395,9 @@ static void stats_tick_locked(void) {
                  (unsigned)(V.lat_dec / n), V.lat_dec_max, (unsigned)(V.lat_wait / n), V.lat_wait_max,
                  (unsigned)(V.lat_pres / n), V.lat_pres_max, (unsigned)(V.lat_tot / n), V.lat_tot_max);
             if (V.lag_n)
-                vlog("[latency] decoder output lag: avg %u.%02u AUs, max %u (%u pictures)", V.lag_sum / V.lag_n,
-                     V.lag_sum * 100 / V.lag_n % 100, V.lag_max, V.lag_n);
+                vlog("[latency] decoder output lag: avg %u.%02u AUs, max %u (%u pictures, %s; drained %u "
+                     "esfull %u ierr %u)", V.lag_sum / V.lag_n, V.lag_sum * 100 / V.lag_n % 100, V.lag_max,
+                     V.lag_n, V.internal ? "internal" : "public", V.n_drained, V.n_esfull, V.n_ierr);
             V.lag_n = V.lag_sum = V.lag_max = 0;
             V.lat_n = 0; V.lat_dec = V.lat_wait = V.lat_pres = V.lat_tot = 0;
             V.lat_dec_max = V.lat_wait_max = V.lat_pres_max = V.lat_tot_max = 0;
@@ -1587,6 +1742,7 @@ int sl_video_args(int argc, char **argv) {
         else if (!strcmp(argv[i], "--sl-video-rgba")) force_rgba = 1;
         else if (!strcmp(argv[i], "--sl-video-copy")) force_copy = 1;
         else if (!strcmp(argv[i], "--sl-video-no-sps-fix")) V.no_sps_fix = 1;
+        else if (!strcmp(argv[i], "--sl-video-public-decoder")) V.public_dec = 1;
         else if (!strcmp(argv[i], "--sl-stall-sampler")) {
             /* debug: sample the decode thread every 2 ms during long DecodeFrame calls */
             SceUID st = sceKernelCreateThread("sl_stall_sampler", sampler_thread, 64, 0x2000, 0, 0, NULL);

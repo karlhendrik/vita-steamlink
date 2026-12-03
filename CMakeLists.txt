@@ -199,7 +199,7 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
                       -Wl,--whole-archive pthread -Wl,--no-whole-archive
                       SDL3_image SDL3_ttf SDL3
                       harfbuzz freetype bz2 png tiff jpeg webpdemux webpmux webp sharpyuv lzma zstd
-                      SceNet_stub SceNetCtl_stub SceSysmodule_stub SceIofilemgr_stub SceProcessmgr_stub SceCamera_stub SceIme_stub SceVideodec_stub SceRtc_stub
+                      SceNet_stub SceNetCtl_stub SceSysmodule_stub SceIofilemgr_stub SceProcessmgr_stub SceCamera_stub SceIme_stub SceVideodec_stub SceCodecEngine_stub SceRtc_stub
                       OpenSLES
                       sndfile
                       mp3lame
