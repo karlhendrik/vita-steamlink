@@ -159,6 +159,7 @@ static struct {
     uint64_t upload_us_sum;
     uint64_t dec_us_sum, dec_us_max, last_dec_us;
     int logged_pics;
+    int no_sps_fix;           /* --sl-video-no-sps-fix */
     /* latency of shown frames: queueInputBuffer -> decoded -> drawn -> present returned */
     uint64_t pend_in, pend_dec, pend_draw;   /* frame drawn in the current render frame */
     uint32_t lat_n, lat_dec_max, lat_wait_max, lat_pres_max, lat_tot_max;
@@ -410,6 +411,172 @@ uint8_t *sl_AMediaCodec_getInputBuffer(AMediaCodec *c, size_t idx, size_t *out_s
     return c->in;
 }
 
+
+/* ---------------------------------------------------------- SPS rewrite ----
+ * Steam's SPS has no VUI bitstream_restriction, so sceAvcdec must assume
+ * picture reordering and keeps up to a full DPB (measured: 4-5 pictures,
+ * 67-83 ms) before it outputs a picture. The stream has no B-frames, so we add
+ * bitstream_restriction with max_num_reorder_frames = 0 and
+ * max_dec_frame_buffering = max_num_ref_frames to every SPS: the decoder then
+ * outputs each picture from the call that decoded it. */
+typedef struct { const uint8_t *p; size_t n, bit; int err; } br_t;
+typedef struct { uint8_t *p; size_t cap, bit; int err; } bw_t;
+static uint32_t br_u(br_t *b, int k) {
+    uint32_t v = 0;
+    while (k--) {
+        if (b->bit >= b->n * 8) { b->err = 1; return 0; }
+        v = (v << 1) | ((b->p[b->bit >> 3] >> (7 - (b->bit & 7))) & 1);
+        b->bit++;
+    }
+    return v;
+}
+static uint32_t br_ue(br_t *b) {
+    int z = 0;
+    while (!br_u(b, 1)) { if (b->err || ++z > 31) { b->err = 1; return 0; } }
+    return z ? (1u << z) - 1 + br_u(b, z) : 0;
+}
+static void bw_u(bw_t *w, uint32_t v, int k) {
+    while (k--) {
+        if (w->bit >= w->cap * 8) { w->err = 1; return; }
+        uint8_t *c = &w->p[w->bit >> 3];
+        int sh = 7 - (w->bit & 7);
+        *c = (uint8_t)((*c & ~(1 << sh)) | (((v >> k) & 1) << sh));
+        w->bit++;
+    }
+}
+static void bw_ue(bw_t *w, uint32_t v) {
+    uint32_t x = v + 1;
+    int len = 32 - __builtin_clz(x);
+    bw_u(w, 0, len - 1);
+    bw_u(w, x, len);
+}
+/* copy helpers: read from r, write the same bits to w */
+static uint32_t cp_u(br_t *r, bw_t *w, int k) { uint32_t v = br_u(r, k); bw_u(w, v, k); return v; }
+static uint32_t cp_ue(br_t *r, bw_t *w) { uint32_t v = br_ue(r); bw_ue(w, v); return v; }
+static void cp_hrd(br_t *r, bw_t *w) {
+    uint32_t cnt = cp_ue(r, w);
+    cp_u(r, w, 8);
+    for (uint32_t i = 0; i <= cnt && i < 32 && !r->err; i++) { cp_ue(r, w); cp_ue(r, w); cp_u(r, w, 1); }
+    cp_u(r, w, 20);
+}
+
+static struct { int refs, had_vui, had_restr, reorder, dpb, logged; uint32_t n_rewritten, n_failed; } SPSI;
+
+/* rbsp (after the NAL header byte) -> rewritten rbsp. Returns bytes, or -1. */
+static int sps_rewrite_rbsp(const uint8_t *in, size_t n, uint8_t *out, size_t cap) {
+    br_t r = { in, n, 0, 0 };
+    bw_t w = { out, cap, 0, 0 };
+    memset(out, 0, cap);
+    uint32_t profile = cp_u(&r, &w, 8);
+    cp_u(&r, &w, 16);                           /* constraint flags, level */
+    cp_ue(&r, &w);                              /* sps id */
+    if (profile == 100 || profile == 110 || profile == 122 || profile == 244 || profile == 44 || profile == 83 ||
+        profile == 86 || profile == 118 || profile == 128 || profile == 138 || profile == 139 || profile == 134 ||
+        profile == 135) {
+        if (cp_ue(&r, &w) == 3) cp_u(&r, &w, 1);
+        cp_ue(&r, &w); cp_ue(&r, &w); cp_u(&r, &w, 1);
+        if (cp_u(&r, &w, 1)) return -1;         /* scaling matrices: leave the SPS alone */
+    }
+    cp_ue(&r, &w);                              /* log2_max_frame_num */
+    uint32_t poc = cp_ue(&r, &w);
+    if (poc == 0) cp_ue(&r, &w);
+    else if (poc == 1) {
+        cp_u(&r, &w, 1); cp_ue(&r, &w); cp_ue(&r, &w);   /* se() copies bit-exact as ue() */
+        uint32_t k = cp_ue(&r, &w);
+        for (uint32_t i = 0; i < k && i < 256 && !r.err; i++) cp_ue(&r, &w);
+    }
+    uint32_t refs = cp_ue(&r, &w);
+    cp_u(&r, &w, 1);                            /* gaps_in_frame_num_allowed */
+    cp_ue(&r, &w); cp_ue(&r, &w);               /* size in MBs */
+    if (!cp_u(&r, &w, 1)) cp_u(&r, &w, 1);      /* frame_mbs_only / mb_adaptive */
+    cp_u(&r, &w, 1);                            /* direct_8x8_inference */
+    if (cp_u(&r, &w, 1)) { cp_ue(&r, &w); cp_ue(&r, &w); cp_ue(&r, &w); cp_ue(&r, &w); }
+    int had_vui = br_u(&r, 1), had_restr = 0, reorder = -1, dpb = -1;
+    bw_u(&w, 1, 1);
+    if (!had_vui) {
+        bw_u(&w, 0, 8);                         /* aspect, overscan, signal, chroma loc, timing, nal/vcl hrd, pic_struct */
+    } else {
+        if (cp_u(&r, &w, 1) && cp_u(&r, &w, 8) == 255) cp_u(&r, &w, 32);
+        if (cp_u(&r, &w, 1)) cp_u(&r, &w, 1);
+        if (cp_u(&r, &w, 1)) { cp_u(&r, &w, 4); if (cp_u(&r, &w, 1)) cp_u(&r, &w, 24); }
+        if (cp_u(&r, &w, 1)) { cp_ue(&r, &w); cp_ue(&r, &w); }
+        if (cp_u(&r, &w, 1)) { cp_u(&r, &w, 32); cp_u(&r, &w, 32); cp_u(&r, &w, 1); }
+        int nal = cp_u(&r, &w, 1);
+        if (nal) cp_hrd(&r, &w);
+        int vcl = cp_u(&r, &w, 1);
+        if (vcl) cp_hrd(&r, &w);
+        if (nal || vcl) cp_u(&r, &w, 1);
+        cp_u(&r, &w, 1);                        /* pic_struct_present */
+        had_restr = br_u(&r, 1);
+        if (had_restr) {
+            br_u(&r, 1); br_ue(&r); br_ue(&r); br_ue(&r); br_ue(&r);
+            reorder = br_ue(&r); dpb = br_ue(&r);
+        }
+    }
+    if (r.err) return -1;
+    uint32_t want_dpb = refs ? refs : 1;
+    bw_u(&w, 1, 1);                             /* bitstream_restriction_flag */
+    bw_u(&w, 1, 1);                             /* motion_vectors_over_pic_boundaries */
+    bw_ue(&w, 2); bw_ue(&w, 1);                 /* max_bytes_per_pic_denom, max_bits_per_mb_denom (defaults) */
+    bw_ue(&w, 16); bw_ue(&w, 16);               /* log2_max_mv_length h/v (defaults) */
+    bw_ue(&w, 0);                               /* max_num_reorder_frames */
+    bw_ue(&w, want_dpb);                        /* max_dec_frame_buffering */
+    bw_u(&w, 1, 1);                             /* rbsp_stop_one_bit + alignment */
+    while (w.bit & 7) bw_u(&w, 0, 1);
+    if (w.err) return -1;
+    SPSI.refs = refs; SPSI.had_vui = had_vui; SPSI.had_restr = had_restr; SPSI.reorder = reorder; SPSI.dpb = dpb;
+    return (int)(w.bit / 8);
+}
+
+/* Rewrite every SPS NAL in an Annex-B AU in place (buf has room up to cap).
+ * Returns the new AU size. */
+static size_t au_fix_sps(uint8_t *au, size_t len, size_t cap) {
+    if (V.no_sps_fix) return len;
+    size_t i = 0;
+    while (i + 4 < len) {
+        if (!(au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1)) { i++; continue; }
+        size_t hdr = i + 3;
+        if ((au[hdr] & 0x1f) != 7) { i = hdr; continue; }
+        size_t end = hdr + 1;
+        while (end + 2 < len && !(au[end] == 0 && au[end + 1] == 0 && (au[end + 2] == 1 || au[end + 2] == 0))) end++;
+        if (end + 2 >= len) end = len;
+        /* unescape */
+        uint8_t rbsp[256], nrb[300], esc[400];
+        size_t m = 0;
+        for (size_t k = hdr + 1; k < end && m < sizeof rbsp; k++) {
+            if (k >= hdr + 3 && au[k] == 3 && au[k - 1] == 0 && au[k - 2] == 0) continue;
+            rbsp[m++] = au[k];
+        }
+        while (m && rbsp[m - 1] == 0) m--;     /* trailing zero bytes belong to the next start code */
+        int nn = m < sizeof rbsp ? sps_rewrite_rbsp(rbsp, m, nrb, sizeof nrb) : -1;
+        if (nn < 0) { SPSI.n_failed++; i = end; continue; }
+        /* escape */
+        size_t e = 0;
+        esc[e++] = au[hdr];
+        int zeros = 0;
+        for (int k = 0; k < nn && e + 2 < sizeof esc; k++) {
+            if (zeros >= 2 && nrb[k] <= 3) { esc[e++] = 3; zeros = 0; }
+            esc[e++] = nrb[k];
+            zeros = nrb[k] == 0 ? zeros + 1 : 0;
+        }
+        size_t old = end - hdr;
+        if (len - old + e > cap) { SPSI.n_failed++; i = end; continue; }
+        memmove(au + hdr + e, au + end, len - end);
+        memcpy(au + hdr, esc, e);
+        len = len - old + e;
+        SPSI.n_rewritten++;
+        if (!SPSI.logged) {
+            SPSI.logged = 1;
+            vlog("[video] SPS: %u ref frames, VUI %s, bitstream_restriction %s (reorder %d, dpb %d) -> "
+                 "rewritten with reorder 0, dpb %d (%u -> %u bytes)", SPSI.refs, SPSI.had_vui ? "yes" : "no",
+                 SPSI.had_restr ? "yes" : "no", SPSI.reorder, SPSI.dpb, SPSI.refs ? SPSI.refs : 1,
+                 (unsigned)old, (unsigned)e);
+        }
+        i = hdr + e;
+    }
+    return len;
+}
+
 static void log_picture(const struct SceAvcdecPicture *p) {
     if (V.logged_pics >= 3) return;
     V.logged_pics++;
@@ -481,6 +648,7 @@ int sl_AMediaCodec_queueInputBuffer(AMediaCodec *c, size_t idx, off_t offset, si
     pthread_mutex_unlock(&V.m);
 
     struct SceAvcdecPicture pic;
+    size = au_fix_sps(c->in + offset, size, IN_CAP - offset);
     const uint8_t *au = c->in + offset;
     uint64_t t0 = now_us();
     int n = decode_into(au, size, seq, dst, &pic);
@@ -1418,6 +1586,7 @@ int sl_video_args(int argc, char **argv) {
         if (!strcmp(argv[i], "--sl-video-test")) test = true;
         else if (!strcmp(argv[i], "--sl-video-rgba")) force_rgba = 1;
         else if (!strcmp(argv[i], "--sl-video-copy")) force_copy = 1;
+        else if (!strcmp(argv[i], "--sl-video-no-sps-fix")) V.no_sps_fix = 1;
         else if (!strcmp(argv[i], "--sl-stall-sampler")) {
             /* debug: sample the decode thread every 2 ms during long DecodeFrame calls */
             SceUID st = sceKernelCreateThread("sl_stall_sampler", sampler_thread, 64, 0x2000, 0, 0, NULL);
