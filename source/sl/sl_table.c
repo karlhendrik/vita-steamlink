@@ -71,12 +71,15 @@
   D("AMediaFormat_getBuffer", sl_AMediaFormat_getBuffer) D("AMediaFormat_toString", sl_AMediaFormat_toString) \
   D("AMediaCodec_createDecoderByType", sl_AMediaCodec_createDecoderByType) \
   D("AMediaCodec_createCodecByName", sl_AMediaCodec_createCodecByName) \
-  D("AMediaCodec_configure", sl_AMediaCodec_fail) D("AMediaCodec_delete", sl_AMediaCodec_fail) \
-  D("AMediaCodec_dequeueInputBuffer", sl_AMediaCodec_fail) D("AMediaCodec_dequeueOutputBuffer", sl_AMediaCodec_fail) \
-  D("AMediaCodec_flush", sl_AMediaCodec_fail) D("AMediaCodec_getInputBuffer", sl_retnull) \
-  D("AMediaCodec_getOutputFormat", sl_retnull) D("AMediaCodec_queueInputBuffer", sl_AMediaCodec_fail) \
-  D("AMediaCodec_releaseOutputBuffer", sl_AMediaCodec_fail) D("AMediaCodec_releaseOutputBufferAtTime", sl_AMediaCodec_fail) \
-  D("AMediaCodec_start", sl_AMediaCodec_fail) D("AMediaCodec_stop", sl_AMediaCodec_fail) \
+  D("AMediaCodec_configure", sl_AMediaCodec_configure) D("AMediaCodec_delete", sl_AMediaCodec_delete) \
+  D("AMediaCodec_dequeueInputBuffer", sl_AMediaCodec_dequeueInputBuffer) \
+  D("AMediaCodec_dequeueOutputBuffer", sl_AMediaCodec_dequeueOutputBuffer) \
+  D("AMediaCodec_flush", sl_AMediaCodec_flush) D("AMediaCodec_getInputBuffer", sl_AMediaCodec_getInputBuffer) \
+  D("AMediaCodec_getOutputFormat", sl_AMediaCodec_getOutputFormat) \
+  D("AMediaCodec_queueInputBuffer", sl_AMediaCodec_queueInputBuffer) \
+  D("AMediaCodec_releaseOutputBuffer", sl_AMediaCodec_releaseOutputBuffer) \
+  D("AMediaCodec_releaseOutputBufferAtTime", sl_AMediaCodec_releaseOutputBufferAtTime) \
+  D("AMediaCodec_start", sl_AMediaCodec_start) D("AMediaCodec_stop", sl_AMediaCodec_stop) \
   D("ANativeWindow_fromSurface", sl_ANativeWindow_fromSurface) D("ANativeWindow_acquire", sl_ANativeWindow_acquire) \
   D("ANativeWindow_release", sl_ANativeWindow_release) D("ANativeWindow_lock", sl_ANativeWindow_lock) \
   D("ANativeWindow_unlockAndPost", sl_ANativeWindow_unlockAndPost) \

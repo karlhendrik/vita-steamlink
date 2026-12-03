@@ -6,18 +6,49 @@
  * JNI Methods
 */
 
-NameToMethodID nameToMethodId[] = {};
+/* Steam Link activity / SDL methods (implemented in sl/sl_video.c). */
+extern jobject sl_jni_getContext(jmethodID id, va_list args);
+extern void sl_jni_showVideoSurface(jmethodID id, va_list args);
+extern void sl_jni_hideVideoSurface(jmethodID id, va_list args);
+extern void sl_jni_setVideoDisplayRect(jmethodID id, va_list args);
+extern void sl_jni_void_nop(jmethodID id, va_list args);
+extern jobject sl_jni_null_object(jmethodID id, va_list args);
+extern jboolean sl_jni_false(jmethodID id, va_list args);
 
-MethodsBoolean methodsBoolean[] = {};
+NameToMethodID nameToMethodId[] = {
+		{ 101, "getContext", METHOD_TYPE_OBJECT },
+		{ 102, "showVideoSurface", METHOD_TYPE_VOID },
+		{ 103, "hideVideoSurface", METHOD_TYPE_VOID },
+		{ 104, "setVideoDisplayRect", METHOD_TYPE_VOID },
+		{ 105, "createVideoTexture", METHOD_TYPE_OBJECT },
+		{ 106, "updateVideoTexture", METHOD_TYPE_VOID },
+		{ 107, "releaseVideoTexture", METHOD_TYPE_VOID },
+		{ 108, "findBestDecoder", METHOD_TYPE_OBJECT },
+		{ 109, "shouldEnableLowLatencyOptions", METHOD_TYPE_BOOLEAN },
+};
+
+MethodsBoolean methodsBoolean[] = {
+		{ 109, sl_jni_false },
+};
 MethodsByte methodsByte[] = {};
 MethodsChar methodsChar[] = {};
 MethodsDouble methodsDouble[] = {};
 MethodsFloat methodsFloat[] = {};
 MethodsInt methodsInt[] = {};
 MethodsLong methodsLong[] = {};
-MethodsObject methodsObject[] = {};
+MethodsObject methodsObject[] = {
+		{ 101, sl_jni_getContext },
+		{ 105, sl_jni_null_object },
+		{ 108, sl_jni_null_object },
+};
 MethodsShort methodsShort[] = {};
-MethodsVoid methodsVoid[] = {};
+MethodsVoid methodsVoid[] = {
+		{ 102, sl_jni_showVideoSurface },
+		{ 103, sl_jni_hideVideoSurface },
+		{ 104, sl_jni_setVideoDisplayRect },
+		{ 106, sl_jni_void_nop },
+		{ 107, sl_jni_void_nop },
+};
 
 /*
  * JNI Fields

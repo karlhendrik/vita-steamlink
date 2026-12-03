@@ -1,9 +1,8 @@
 /*
  * Steam Link Vita: Android media NDK + SDL Android extras.
  *
- * Milestone 1: AMediaFormat is a real key/value store; AMediaCodec refuses to
- * create a decoder (logged), so we can see how far the client gets. The
- * sceAvcdec-backed decoder replaces the codec part in milestone 2.
+ * AMediaFormat is a real key/value store; the sceAvcdec-backed AMediaCodec and
+ * the render hooks that draw decoded frames are in sl_video.c.
  */
 #include <stdint.h>
 #include <stdlib.h>
@@ -74,16 +73,7 @@ const char *sl_AMediaFormat_toString(AMediaFormat *f) {
     return b;
 }
 
-/* ---- AMediaCodec (milestone 1: no decoder yet) ---- */
-void *sl_AMediaCodec_createDecoderByType(const char *mime) {
-    l_warn("AMediaCodec_createDecoderByType(%s): no decoder yet", mime ? mime : "-");
-    return NULL;
-}
-void *sl_AMediaCodec_createCodecByName(const char *name) {
-    l_warn("AMediaCodec_createCodecByName(%s): no decoder yet", name ? name : "-");
-    return NULL;
-}
-int sl_AMediaCodec_fail(void) { return -10000; /* AMEDIA_ERROR_UNKNOWN */ }
+/* ---- AMediaCodec: see sl_video.c (sceAvcdec-backed) ---- */
 
 /* ---- ANativeWindow ---- */
 static int fake_window;
@@ -104,11 +94,7 @@ int sl_SDL_GetAndroidSDKVersion(void) { return 30; }
 void sl_SDL_SendAndroidBackButton(void) {}
 bool sl_SDL_SetRenderHDRHeadroom(void *r, float h) { return true; }
 
-/* Render hooks: milestone 2 draws the decoded video right after the clear. */
-extern bool SDL_RenderClear(void *r);
-extern bool SDL_RenderPresent(void *r);
-bool sl_SDL_RenderClear(void *r) { return SDL_RenderClear(r); }
-bool sl_SDL_RenderPresent(void *r) { return SDL_RenderPresent(r); }
+/* SDL_RenderClear/SDL_RenderPresent hooks (video drawing) live in sl_video.c. */
 
 /* libmain refuses to run unless SDL reports >= the 3.5.0 it was built with.
  * The Vita SDL3 is 3.4.20; the APIs it uses exist there. */

@@ -121,6 +121,7 @@ set(SOURCES
     source/sl/sl_net.c
     source/sl/sl_libc.c
     source/sl/sl_media.c
+    source/sl/sl_video.c
     source/sl/sl_window.c
     source/sl/sl_pair.c
     source/sl/sl_table.c
