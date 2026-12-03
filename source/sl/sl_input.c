@@ -40,6 +40,7 @@
 #include <pthread.h>
 #include <SDL3/SDL.h>
 #include <so_util/so_util.h>
+#include <kubridge.h>
 
 extern void SDL_SetMainReady(void); /* SDL_main.h would redefine main */
 
@@ -117,6 +118,7 @@ static struct {
     int poll_hz;             /* input thread rate */
     int tap_ms;              /* shortest press delivered for a held-back combo tap */
     int hid_boost;           /* raise libmain's HID report thread priority */
+    int hid_period_ms;       /* libmain's HID report loop sleep (Valve: 8 ms) */
     Uint16 vid, pid;
     char name[48];
     struct { Uint32 in; int out; } combo[MAX_COMBOS];
@@ -262,6 +264,7 @@ static void apply_line(char *line) {
     else if (!strcasecmp(k, "poll_hz")) cfg.poll_hz = SDL_clamp(atoi(v), 125, 1000);
     else if (!strcasecmp(k, "tap_ms")) cfg.tap_ms = SDL_clamp(atoi(v), 0, 200);
     else if (!strcasecmp(k, "hid_boost")) cfg.hid_boost = atoi(v);
+    else if (!strcasecmp(k, "hid_period_ms")) cfg.hid_period_ms = SDL_clamp(atoi(v), 1, 8);
     else if (!strcasecmp(k, "combo")) parse_combo(v);
     else if (!strcasecmp(k, "combo_ms")) cfg.combo_ms = SDL_clamp(atoi(v), 0, 500);
     else sl_logf("[input] unknown key '%s'\n", k);
@@ -292,6 +295,7 @@ static void load_config(void) {
     cfg.poll_hz = 500;
     cfg.tap_ms = 40;
     cfg.hid_boost = 1;
+    cfg.hid_period_ms = 4;
     set_type("ps4");
     cfg.combo[0].in = BIT(SDL_GAMEPAD_BUTTON_BACK) | BIT(SDL_GAMEPAD_BUTTON_START);
     cfg.combo[0].out = SDL_GAMEPAD_BUTTON_GUIDE;
@@ -370,8 +374,9 @@ static int any_front_zone(void) {
  * deadzone is 0, outside it the range is stretched so the outer edge (minus
  * stick_outer) is full deflection. Up and left are negative, as SDL expects. */
 static void stick_pair(int rx, int ry, Sint16 *ox, Sint16 *oy) {
-    float x = (rx - 127.5f) / 127.5f, y = (ry - 127.5f) / 127.5f;
-    float dz = cfg.deadzone ? cfg.deadzone / 127.5f : cfg.stick_dz / 100.0f;
+    /* 128 is rest; 0 and 255 are the ends (128 counts down, 127 up) */
+    float x = (rx - 128) / (rx < 128 ? 128.0f : 127.0f), y = (ry - 128) / (ry < 128 ? 128.0f : 127.0f);
+    float dz = cfg.deadzone ? cfg.deadzone / 127.0f : cfg.stick_dz / 100.0f;
     float edge = 1.0f - cfg.stick_outer / 100.0f;
     float m = SDL_sqrtf(x * x + y * y);
     if (m <= dz || edge <= dz) { *ox = *oy = 0; return; }
@@ -698,10 +703,32 @@ static int hid_read_hook(void *self, unsigned char *buf, unsigned len, int timeo
     return r;
 }
 
+/* libmain's HID report thread (CStreamPlayer::RunHIDDeviceReportThread) is
+ * "loop { UpdateHIDDeviceReports(); ThreadSleep(8); }", so a committed state
+ * waits up to ~8 ms (+ wake-up jitter) before it is sent. Patch the sleep's
+ * immediate ("movs r0, #8" at +0x40) to hid_period_ms. Only if the bytes
+ * match this libmain build. */
+static void patch_hid_period(void) {
+    if (cfg.hid_period_ms == 8) return;
+    uintptr_t f = so_symbol(&so_mod, "_ZN13CStreamPlayer24RunHIDDeviceReportThreadEv");
+    if (!f) { sl_logf("[input] HID period patch: symbol not found\n"); return; }
+    Uint16 *ins = (Uint16 *)((f & ~(uintptr_t)1) + 0x40);
+    /* expect: blx UpdateHIDDeviceReports (f7xx/f000 pair) ; movs r0, #8 ; blx ThreadSleep */
+    if (ins[0] != 0x2008 || (ins[1] & 0xf800) != 0xf000 || (ins[-2] & 0xf800) != 0xf000) {
+        sl_logf("[input] HID period patch: unexpected code %04x %04x, left at 8 ms\n", ins[0], ins[1]);
+        return;
+    }
+    Uint16 v = (Uint16)(0x2000 | cfg.hid_period_ms);
+    kuKernelCpuUnrestrictedMemcpy(ins, &v, sizeof v);
+    kuKernelFlushCaches(ins, sizeof v);
+    sl_logf("[input] HID report loop sleep 8 -> %d ms\n", ins[0] & 0xff);
+}
+
 static void hook_hid_read(void) {
     static int done;
     if (done || !so_mod.text_base) return;
     done = 1;
+    patch_hid_period();
     uintptr_t vt = so_symbol(&so_mod, "_ZTV20CHIDDeviceSDLGamepad");
     uintptr_t rd = so_symbol(&so_mod, "_ZN20CHIDDeviceSDLGamepad4ReadEPhji");
     if (!vt || !rd) { sl_logf("[input] HID Read hook: symbols not found\n"); return; }
