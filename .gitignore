@@ -4,3 +4,10 @@ build/*
 cmake-build-*/
 lib/libc_bridge/out/
 apk/
+.tmp/
+*.so
+*.apk
+args.txt
+pin.txt
+log.txt
+*.log

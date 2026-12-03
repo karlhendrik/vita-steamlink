@@ -18,7 +18,7 @@ set(VITA_VERSION "01.00")
 # No ATTRIBUTE2=12: the enlarged budget forces Sony to close a suspended VitaOS first.
 
 # Optional: used for "send" and "dump" targets
-set(PSVITAIP "192.168.0.198" CACHE STRING "PSVita IP (for FTP access)")
+set(PSVITAIP "0.0.0.0" CACHE STRING "PSVita IP for the send target (vitacompanion FTP); pass -DPSVITAIP=...")
 set(PARSECOREPATH "$ENV{PARSECOREPATH}" CACHE STRING "vita-parse-core main.py")
 
 # Game-specific definitions
