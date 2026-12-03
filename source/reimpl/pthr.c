@@ -15,6 +15,8 @@
 #include <psp2/kernel/clib.h>
 #include <psp2/kernel/threadmgr.h>
 #include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
 
 #include "utils/utils.h"
 #include "utils/logger.h"
@@ -107,64 +109,69 @@ PTHR_INLINE int _attr_t_static_init(pthread_attr_t_bionic * attr) {
     return 0;
 }
 
-// null check for `mutex` param must be performed before this, `attr` is fine as null
-PTHR_INLINE int _mutex_t_static_init(pthread_mutex_t_bionic * mutex, const pthread_mutexattr_t * attr) {
-    int ret = 0, kind = PTHREAD_MUTEX_NORMAL;
-
-    if (isObjectInitialized(mutex)) {
-        //logv_debug("mutex already initialized: %p", mutex);
-        return ret;
-    }
-
-    if (attr) {
-        pthread_mutexattr_gettype((pthread_mutexattr_t *) attr, &kind);
-    } else {
-        if (* (int *) mutex == BIONIC_PTHREAD_MUTEX_INITIALIZER) kind = PTHREAD_MUTEX_NORMAL;
-        else if (* (int *) mutex == BIONIC_PTHREAD_RECURSIVE_MUTEX_INITIALIZER) kind = PTHREAD_MUTEX_RECURSIVE;
-        else if (* (int *) mutex == BIONIC_PTHREAD_ERRORCHECK_MUTEX_INITIALIZER) kind = PTHREAD_MUTEX_ERRORCHECK;
-    }
-
-    pthread_mutex_t mut;
-    mutex->real_ptr = malloc(sizeof(pthread_mutex_t));
-    sceClibMemcpy(mutex->real_ptr, &mut, sizeof(pthread_mutex_t));
-
-    pthread_mutexattr_t mutattr;
-    pthread_mutexattr_init(&mutattr);
-    pthread_mutexattr_settype(&mutattr, kind);
-    ret = pthread_mutex_init(mutex->real_ptr, &mutattr);
-    pthread_mutexattr_destroy(&mutattr);
-
-    if (ret == 0) {
-        rememberObject(mutex);
-    } else {
-        l_error("mutex initialization for %p has failed", mutex);
-    }
-
-    return ret;
+/*
+ * bionic's pthread_mutex_t / pthread_cond_t are one 32-bit word. We keep a
+ * pointer to the real (pthread-embedded) object in it. The word is either a
+ * bionic static initializer (0, or 0x4000 / 0x8000 for recursive /
+ * errorcheck mutexes) or our heap pointer, so "initialized?" is a value
+ * check. (This replaces a 1024-entry table of initialized addresses: once
+ * Steam Link had made more objects than that, every lock/wait/signal on a
+ * new object silently got a fresh object, so condition signals were lost and
+ * waits only ended on their timeouts.) Lazy init publishes the new object
+ * with a compare-and-swap so racing threads agree on one.
+ */
+static inline int pthr_is_static(uintptr_t v) {
+    return v == BIONIC_PTHREAD_MUTEX_INITIALIZER || v == BIONIC_PTHREAD_RECURSIVE_MUTEX_INITIALIZER ||
+           v == BIONIC_PTHREAD_ERRORCHECK_MUTEX_INITIALIZER;
 }
 
-// null check for `cond` param must be performed before this, `attr` is fine as null
-PTHR_INLINE int _cond_t_static_init(pthread_cond_t_bionic * cond, const pthread_condattr_t * attr) {
-    int ret = 0;
+static pthread_mutex_t *pthr_new_mutex(int kind) {
+    pthread_mutex_t *m = calloc(1, sizeof *m);
+    if (!m) return NULL;
+    pthread_mutexattr_t a;
+    pthread_mutexattr_init(&a);
+    pthread_mutexattr_settype(&a, kind);
+    int ret = pthread_mutex_init(m, &a);
+    pthread_mutexattr_destroy(&a);
+    if (ret != 0) { l_error("mutex init failed: %d", ret); free(m); return NULL; }
+    return m;
+}
 
-    if (isObjectInitialized(cond)) {
-        //logv_debug("cond already initialized: %p", cond);
-        return ret;
-    }
+/* Real mutex behind a bionic one, created on first use for static initializers. */
+static pthread_mutex_t *pthr_real_mutex(pthread_mutex_t_bionic *mutex) {
+    uintptr_t v = __atomic_load_n((uintptr_t *)&mutex->real_ptr, __ATOMIC_ACQUIRE);
+    if (!pthr_is_static(v)) return (pthread_mutex_t *)v;
+    int kind = v == BIONIC_PTHREAD_RECURSIVE_MUTEX_INITIALIZER ? PTHREAD_MUTEX_RECURSIVE
+             : v == BIONIC_PTHREAD_ERRORCHECK_MUTEX_INITIALIZER ? PTHREAD_MUTEX_ERRORCHECK : PTHREAD_MUTEX_NORMAL;
+    pthread_mutex_t *m = pthr_new_mutex(kind);
+    if (!m) return NULL;
+    if (__atomic_compare_exchange_n((uintptr_t *)&mutex->real_ptr, &v, (uintptr_t)m, false, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE))
+        return m;
+    pthread_mutex_destroy(m); /* another thread won; v now holds its object */
+    free(m);
+    return (pthread_mutex_t *)v;
+}
 
-    pthread_cond_t c;
-    cond->real_ptr = malloc(sizeof(pthread_cond_t));
-    sceClibMemcpy(cond->real_ptr, &c, sizeof(pthread_cond_t));
+static pthread_cond_t *pthr_new_cond(const pthread_condattr_t *attr) {
+    pthread_cond_t *c = calloc(1, sizeof *c);
+    if (!c) return NULL;
+    int ret = pthread_cond_init(c, attr);
+    if (ret != 0) { l_error("cond init failed: %d", ret); free(c); return NULL; }
+    return c;
+}
 
-    ret = pthread_cond_init(cond->real_ptr, attr);
-
-    if (ret == 0) {
-        rememberObject(cond);
-    } else {
-        l_error("cond initialization for %p has failed", cond);
-    }
-
-    return ret;
+static pthread_cond_t *pthr_real_cond(pthread_cond_t_bionic *cond) {
+    uintptr_t v = __atomic_load_n((uintptr_t *)&cond->real_ptr, __ATOMIC_ACQUIRE);
+    if (v != BIONIC_PTHREAD_COND_INITIALIZER) return (pthread_cond_t *)v;
+    pthread_cond_t *c = pthr_new_cond(NULL);
+    if (!c) return NULL;
+    if (__atomic_compare_exchange_n((uintptr_t *)&cond->real_ptr, &v, (uintptr_t)c, false, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE))
+        return c;
+    pthread_cond_destroy(c);
+    free(c);
+    return (pthread_cond_t *)v;
 }
 
 int pthread_create_soloader(pthread_t *thread, const pthread_attr_t_bionic *attr, void *(*start)(void *), void *param) {
@@ -208,39 +215,45 @@ int pthread_kill_soloader(pthread_t thread, int sig)
 int pthread_mutex_init_soloader(pthread_mutex_t_bionic *uid, const pthread_mutexattr_t *attr)
 {
     if (!uid) return EINVAL;
-    return _mutex_t_static_init(uid, attr);
+    int kind = PTHREAD_MUTEX_NORMAL;
+    if (attr) pthread_mutexattr_gettype((pthread_mutexattr_t *)attr, &kind);
+    /* Explicit init: the word may hold garbage (reused memory), so overwrite it. */
+    pthread_mutex_t *m = pthr_new_mutex(kind);
+    if (!m) return ENOMEM;
+    __atomic_store_n((uintptr_t *)&uid->real_ptr, (uintptr_t)m, __ATOMIC_RELEASE);
+    return 0;
 }
 
 int pthread_mutex_destroy_soloader(pthread_mutex_t_bionic *mutex)
 {
     if (!mutex) return 0;
-    forgetObject(mutex);
-    if (!mutex->real_ptr) return 0; /* static initializer, never locked: nothing to free */
-    int ret = pthread_mutex_destroy(mutex->real_ptr);
-    if (mutex->real_ptr) free(mutex->real_ptr);
-    mutex->real_ptr = 0x0;
+    uintptr_t v = __atomic_exchange_n((uintptr_t *)&mutex->real_ptr, 0, __ATOMIC_ACQ_REL);
+    if (pthr_is_static(v)) return 0; /* static initializer, never locked: nothing to free */
+    int ret = pthread_mutex_destroy((pthread_mutex_t *)v);
+    free((void *)v);
     return ret;
 }
 
 int pthread_mutex_lock_soloader(pthread_mutex_t_bionic *mutex)
 {
     if (!mutex) return EINVAL;
-    _mutex_t_static_init(mutex, NULL);
-    return pthread_mutex_lock(mutex->real_ptr);
+    pthread_mutex_t *m = pthr_real_mutex(mutex);
+    return m ? pthread_mutex_lock(m) : ENOMEM;
 }
 
 int pthread_mutex_trylock_soloader(pthread_mutex_t_bionic *mutex)
 {
     if (!mutex) return EINVAL;
-    _mutex_t_static_init(mutex, NULL);
-    return pthread_mutex_trylock(mutex->real_ptr);
+    pthread_mutex_t *m = pthr_real_mutex(mutex);
+    return m ? pthread_mutex_trylock(m) : ENOMEM;
 }
 
 int pthread_mutex_unlock_soloader(pthread_mutex_t_bionic *mutex)
 {
     if (!mutex) return EINVAL;
-    if (!mutex->real_ptr) return EINVAL;
-    return pthread_mutex_unlock(mutex->real_ptr);
+    uintptr_t v = __atomic_load_n((uintptr_t *)&mutex->real_ptr, __ATOMIC_ACQUIRE);
+    if (pthr_is_static(v)) return EPERM;
+    return pthread_mutex_unlock((pthread_mutex_t *)v);
 }
 
 int pthread_join_soloader(pthread_t thread, void **value_ptr)
@@ -264,58 +277,53 @@ int pthread_cond_init_soloader(pthread_cond_t_bionic *cond,
                                const pthread_condattr_t *attr)
 {
     if (!cond) return EINVAL;
-
-    return _cond_t_static_init(cond, attr);
+    pthread_cond_t *c = pthr_new_cond(attr);
+    if (!c) return ENOMEM;
+    __atomic_store_n((uintptr_t *)&cond->real_ptr, (uintptr_t)c, __ATOMIC_RELEASE);
+    return 0;
 }
 
 int pthread_cond_destroy_soloader(pthread_cond_t_bionic *cond)
 {
     if (!cond) return 0;
-    forgetObject(cond);
-    if (!cond->real_ptr) return 0;
-    int ret = pthread_cond_destroy(cond->real_ptr);
-    if (cond->real_ptr) free(cond->real_ptr);
-    cond->real_ptr = 0x0;
+    uintptr_t v = __atomic_exchange_n((uintptr_t *)&cond->real_ptr, 0, __ATOMIC_ACQ_REL);
+    if (v == BIONIC_PTHREAD_COND_INITIALIZER) return 0;
+    int ret = pthread_cond_destroy((pthread_cond_t *)v);
+    free((void *)v);
     return ret;
 }
 
 int pthread_cond_signal_soloader(pthread_cond_t_bionic *cond)
 {
     if (!cond) return EINVAL;
-
-    _cond_t_static_init(cond, NULL);
-
-    return pthread_cond_signal(cond->real_ptr);
+    pthread_cond_t *c = pthr_real_cond(cond);
+    return c ? pthread_cond_signal(c) : ENOMEM;
 }
 
 int pthread_cond_timedwait_soloader(pthread_cond_t_bionic *cond, pthread_mutex_t_bionic *mutex, struct timespec *abstime)
 {
     if (!cond || !mutex) return EINVAL;
-
-    _cond_t_static_init(cond, NULL);
-    _mutex_t_static_init(mutex, NULL);
-
-    return pthread_cond_timedwait(cond->real_ptr, mutex->real_ptr, abstime);
+    pthread_cond_t *c = pthr_real_cond(cond);
+    pthread_mutex_t *m = pthr_real_mutex(mutex);
+    if (!c || !m) return ENOMEM;
+    return pthread_cond_timedwait(c, m, abstime);
 }
 
 
 int pthread_cond_wait_soloader(pthread_cond_t_bionic *cond, pthread_mutex_t_bionic *mutex)
 {
     if (!cond || !mutex) return EINVAL;
-
-    _cond_t_static_init(cond, NULL);
-    _mutex_t_static_init(mutex, NULL);
-
-    return pthread_cond_wait(cond->real_ptr, mutex->real_ptr);
+    pthread_cond_t *c = pthr_real_cond(cond);
+    pthread_mutex_t *m = pthr_real_mutex(mutex);
+    if (!c || !m) return ENOMEM;
+    return pthread_cond_wait(c, m);
 }
 
 int pthread_cond_broadcast_soloader(pthread_cond_t_bionic *cond)
 {
     if (!cond) return EINVAL;
-
-    _cond_t_static_init(cond, NULL);
-
-    return pthread_cond_broadcast(cond->real_ptr);
+    pthread_cond_t *c = pthr_real_cond(cond);
+    return c ? pthread_cond_broadcast(c) : ENOMEM;
 }
 
 int pthread_attr_init_soloader(pthread_attr_t_bionic *attr)
