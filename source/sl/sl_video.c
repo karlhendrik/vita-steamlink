@@ -12,14 +12,20 @@
  *
  * Here AMediaCodec is backed by sceAvcdec. Decoding happens synchronously in
  * queueInputBuffer (libmain's decode thread), straight into NV12 SDL textures
- * (zero copy; GXM samples them directly). "Releasing to the surface" makes the
- * frame current; it is drawn on the render thread right away (we are between
- * libmain's SDL_RenderClear and its overlays) and again after every
- * SDL_RenderClear until the next frame arrives.
+ * (zero copy; GXM samples them directly). libmain's render pass
+ * (BRenderFrameVideoSurface, on the render thread, after ClearScreen or
+ * DrawBorders and before the UI overlays) drains dequeueOutputBuffer and
+ * releases the frame to show: we draw it right there. If that pass finds no
+ * newer picture, the final empty dequeueOutputBuffer draws the current one
+ * again, and so does every SDL_RenderClear (startup, menus).
  *
- * Fallbacks, chosen at runtime: if sceAvcdec rejects texture memory, decode
- * into our own physically contiguous buffers and upload with
- * SDL_UpdateNVTexture ("copy mode"); if it rejects NV12 output, use RGBA.
+ * The UI overlay surface Android uses next to a video surface is turned off
+ * (ANDROID_CreateOverlay hook), so the player draws on a GXM window renderer.
+ *
+ * Fallbacks, chosen at runtime: before the textures exist (they are made on
+ * the render thread), or if sceAvcdec rejects texture memory, decode into our
+ * own physically contiguous buffers and upload with SDL_UpdateNVTexture when
+ * shown ("copy mode"); if it rejects NV12 output, use RGBA.
  *
  * Self-test: args.txt line "--sl-video-test" plus ux0:data/steamlink/test.h264
  * runs this decoder on that file instead of SDL_main and logs timings.
@@ -86,6 +92,8 @@ typedef struct {
     uint32_t retired_at;
     int w, h;          /* visible picture size */
     int cs;            /* SDL colorspace the picture wants */
+    uint8_t *data;     /* where the decoder wrote it: pix[i] (texture) or copy[i] */
+    int in_tex;        /* data is the slot texture's own memory (zero copy) */
 } slot_t;
 
 typedef struct AMediaCodec {
@@ -130,17 +138,20 @@ static struct {
     int tex_w, tex_h, tex_rgba, tex_cs;
     int want_cs;              /* colorspace requested for the textures */
     int textures_ok;          /* tex[] match aw/ah/rgba/cs on renderer r */
+    int reupload;             /* shown frame is in copy[]; its texture was recreated */
     int drop_textures;        /* codec gone: free them on the render thread */
 
     /* display */
     int visible;
     int rect_x, rect_y, rect_w, rect_h;
-    SceUID render_thread;
+    SceUID render_thread, decode_thread;
     int in_frame;
+    int drawn;                /* video drawn since the last present */
     uint32_t presents;
 
     /* stats */
-    uint32_t n_dec, n_out, n_err, n_drop_noslot, n_stolen;
+    uint32_t n_dec, n_out, n_err, n_drop_noslot, n_stolen, n_upload, n_shown, n_dq;
+    uint64_t upload_us_sum;
     uint64_t dec_us_sum, dec_us_max, last_dec_us;
     int logged_pics;
 } V = { .m = PTHREAD_MUTEX_INITIALIZER, .shown = -1, .frame_uid = -1, .scratch_uid = -1, .copy_uid = -1 };
@@ -241,10 +252,24 @@ static void slots_reset_locked(void) {
     V.fifo_n = 0;
 }
 
-/* A slot the decoder may write: FREE with a target buffer. */
-static int slot_has_target(int i) {
-    return V.copy_mode ? (i < NCOPY && V.copy[i] != NULL) : (V.textures_ok && V.pix[i] != NULL);
+/* Drop frames that live in texture memory (textures are being replaced). */
+static void slots_reset_tex_locked(void) {
+    for (int i = 0; i < NSLOT; i++)
+        if (V.s[i].state != S_DECODING && V.s[i].state != S_FREE && V.s[i].in_tex) V.s[i].state = S_FREE;
+    if (V.shown >= 0 && V.s[V.shown].state != S_SHOWN) V.shown = -1;
 }
+
+/* Where the decoder writes slot i: straight into its texture when we can,
+ * else into our own buffer (copy mode, or textures not created yet: the
+ * render thread makes them on its next frame, and libmain must never see
+ * dequeueOutputBuffer starve meanwhile). */
+static uint8_t *slot_target(int i, int *in_tex) {
+    *in_tex = 0;
+    if (!V.copy_mode && V.textures_ok && V.pix[i]) { *in_tex = 1; return V.pix[i]; }
+    if (i < NCOPY && V.copy[i]) return V.copy[i];
+    return NULL;
+}
+static int slot_has_target(int i) { int t; return slot_target(i, &t) != NULL; }
 
 /* ----------------------------------------------------------- AMediaCodec API */
 AMediaCodec *sl_AMediaCodec_createDecoderByType(const char *mime) {
@@ -302,7 +327,7 @@ int sl_AMediaCodec_start(AMediaCodec *c) {
     V.copy_mode = force_copy || V.copy_mode;
     int r = dec_open(c->cfg_w, c->cfg_h);
     if (r == 0) r = ensure_scratch();
-    if (r == 0 && V.copy_mode) r = ensure_copy_bufs();
+    if (r == 0) r = ensure_copy_bufs();   /* also the fallback before textures exist */
     if (r < 0) { lib_term(); pthread_mutex_unlock(&V.m); return -10000; }
     V.owner = c;
     V.want_cs = c->cfg_cs;
@@ -414,6 +439,7 @@ int sl_AMediaCodec_queueInputBuffer(AMediaCodec *c, size_t idx, off_t offset, si
     c->in_busy = 0;
     if (!c->started || !V.dec_open || V.owner != c) return -10000;
     if (size == 0 || offset < 0 || (size_t)offset + size > IN_CAP) return 0;
+    V.decode_thread = sceKernelGetThreadId();
 
     pthread_mutex_lock(&V.m);
     /* Pick an output: a free slot, else steal the oldest undequeued frame. */
@@ -428,9 +454,12 @@ int sl_AMediaCodec_queueInputBuffer(AMediaCodec *c, size_t idx, off_t offset, si
     uint8_t *dst = V.scratch;
     bool to_texture = false;
     if (slot >= 0) {
+        int in_tex = 0;
         V.s[slot].state = S_DECODING;
-        dst = V.copy_mode ? V.copy[slot] : V.pix[slot];
-        to_texture = !V.copy_mode;
+        dst = slot_target(slot, &in_tex);
+        V.s[slot].data = dst;
+        V.s[slot].in_tex = in_tex;
+        to_texture = in_tex;
     } else {
         V.n_drop_noslot++;
     }
@@ -452,7 +481,7 @@ int sl_AMediaCodec_queueInputBuffer(AMediaCodec *c, size_t idx, off_t offset, si
             V.rgba = 1;
             V.textures_ok = 0;
             ensure_scratch();
-            if (V.copy_mode) ensure_copy_bufs();
+            ensure_copy_bufs();
             pthread_mutex_unlock(&V.m);
             to_texture = false;
             dst = V.scratch;
@@ -499,8 +528,7 @@ int sl_AMediaCodec_queueInputBuffer(AMediaCodec *c, size_t idx, off_t offset, si
     bool slot_valid = slot >= 0 && V.s[slot].state == S_DECODING;
     if (slot_valid) {
         /* If we fell back to scratch mid-call, the slot didn't get the picture. */
-        uint8_t *expect = V.copy_mode ? V.copy[slot] : V.pix[slot];
-        if (n == 1 && dst == expect && dst != NULL) {
+        if (n == 1 && dst == V.s[slot].data && dst != NULL) {
             slot_t *s = &V.s[slot];
             s->state = S_READY;
             s->pts = out_pts;
@@ -522,6 +550,8 @@ int sl_AMediaCodec_queueInputBuffer(AMediaCodec *c, size_t idx, off_t offset, si
     return 0;
 }
 
+static void video_draw_now(SDL_Renderer *r);
+
 ssize_t sl_AMediaCodec_dequeueOutputBuffer(AMediaCodec *c, AMediaCodecBufferInfo *info, int64_t timeoutUs) {
     if (!c || !c->started) return -1;
     uint64_t deadline = now_us() + (timeoutUs > 0 ? (uint64_t)timeoutUs : 0);
@@ -531,6 +561,7 @@ ssize_t sl_AMediaCodec_dequeueOutputBuffer(AMediaCodec *c, AMediaCodecBufferInfo
         for (int i = 0; i < NSLOT; i++)
             if (V.s[i].state == S_READY && (best < 0 || V.s[i].seq < V.s[best].seq)) best = i;
         if (best >= 0) {
+            V.n_dq++;
             V.s[best].state = S_DEQUEUED;
             if (info) {
                 info->offset = 0;
@@ -541,12 +572,14 @@ ssize_t sl_AMediaCodec_dequeueOutputBuffer(AMediaCodec *c, AMediaCodecBufferInfo
         }
         pthread_mutex_unlock(&V.m);
         if (best >= 0) return best;
-        if (timeoutUs <= 0 || now_us() >= deadline) return -1;
+        if (timeoutUs <= 0 || now_us() >= deadline) break;
         sceKernelDelayThread(1000);
     }
+    /* libmain's render pass (BRenderFrameVideoSurface) ends here when there is
+     * no newer picture: the video still has to be drawn into this frame. */
+    if (!V.drawn && V.r && sceKernelGetThreadId() == V.render_thread) video_draw_now(V.r);
+    return -1;
 }
-
-static void video_draw_now(SDL_Renderer *r);
 
 static int release(AMediaCodec *c, size_t idx, bool render) {
     if (!c || idx >= NSLOT) return -10000;
@@ -556,7 +589,10 @@ static int release(AMediaCodec *c, size_t idx, bool render) {
         if (render) { s->state = S_QUEUED; s->qseq = ++V.rel_seq; }
         else s->state = S_FREE;
     }
-    bool draw = render && V.in_frame && V.r && sceKernelGetThreadId() == V.render_thread;
+    /* Draw right away on the render thread: libmain calls this from
+     * CVideoFrame::Render, after its ClearScreen/DrawBorders and before the
+     * overlays. (During streaming it uses DrawBorders, not SDL_RenderClear.) */
+    bool draw = render && V.r && sceKernelGetThreadId() == V.render_thread;
     pthread_mutex_unlock(&V.m);
     if (draw) video_draw_now(V.r);
     return 0;
@@ -605,7 +641,9 @@ static void ensure_textures_locked(SDL_Renderer *r) {
     else { /* another renderer: the old textures died with it (or will) */
         for (int i = 0; i < NSLOT; i++) { V.tex[i] = NULL; V.pix[i] = NULL; }
     }
-    slots_reset_locked();
+    /* Frames in texture memory are gone; frames in copy[] survive (uploaded when shown). */
+    slots_reset_tex_locked();
+    V.reupload = V.shown >= 0;
     V.r = r;
     SDL_PixelFormat fmt = V.rgba ? SDL_PIXELFORMAT_ABGR8888 : SDL_PIXELFORMAT_NV12;
     SDL_PropertiesID p = SDL_CreateProperties();
@@ -664,7 +702,12 @@ static void video_draw_now(SDL_Renderer *r) {
             }
             V.s[best].state = S_SHOWN;
             V.shown = best;
-            if (V.copy_mode) upload = best;
+            V.n_shown++;
+            V.reupload = 0;
+            if (!V.s[best].in_tex) upload = best;
+        } else if (V.reupload && V.shown >= 0 && V.s[V.shown].state == S_SHOWN) {
+            V.reupload = 0;
+            if (!V.s[V.shown].in_tex) upload = V.shown;
         }
         if (V.shown >= 0 && V.s[V.shown].state == S_SHOWN && V.visible) {
             draw = V.shown;
@@ -674,12 +717,15 @@ static void video_draw_now(SDL_Renderer *r) {
     pthread_mutex_unlock(&V.m);
 
     /* SHOWN slots are never written by the decoder, so no lock needed below. */
-    if (upload >= 0 && V.copy[upload]) {
+    uint8_t *src_buf = upload >= 0 ? V.s[upload].data : NULL;
+    if (src_buf && V.tex[upload]) {
         uint64_t t0 = now_us();
-        if (V.rgba) SDL_UpdateTexture(V.tex[upload], NULL, V.copy[upload], V.aw * 4);
-        else SDL_UpdateNVTexture(V.tex[upload], NULL, V.copy[upload], V.aw, V.copy[upload] + V.aw * V.ah, V.aw);
-        static int nlog;
-        if (nlog++ < 3) vlog("[video] copy-mode upload %u us", (unsigned)(now_us() - t0));
+        if (V.rgba) SDL_UpdateTexture(V.tex[upload], NULL, src_buf, V.aw * 4);
+        else SDL_UpdateNVTexture(V.tex[upload], NULL, src_buf, V.aw, src_buf + V.aw * V.ah, V.aw);
+        uint32_t dt = (uint32_t)(now_us() - t0);
+        V.n_upload++;
+        V.upload_us_sum += dt;
+        if (V.n_upload <= 3) vlog("[video] upload from own buffer %u us", (unsigned)dt);
     }
     if (draw < 0 || w <= 0 || h <= 0) return;
 
@@ -694,6 +740,7 @@ static void video_draw_now(SDL_Renderer *r) {
         dst.x = (ow - dst.w) / 2; dst.y = (oh - dst.h) / 2;
     }
     SDL_RenderTexture(r, V.tex[draw], &src, &dst);
+    V.drawn = 1;
 }
 
 extern bool SDL_RenderClear(SDL_Renderer *r);
@@ -709,11 +756,59 @@ bool sl_SDL_RenderClear(SDL_Renderer *r) {
     return ok;
 }
 
+/* Scheduling snapshot of one thread: CPU time used since the last call. */
+extern SceUID sl_net_rx_thread;
+static void thread_line(const char *what, SceUID tid, uint64_t *last_clk, uint32_t ms) {
+    if (tid <= 0) return;
+    SceKernelThreadInfo ti = { .size = sizeof ti };
+    if (sceKernelGetThreadInfo(tid, &ti) < 0) return;
+    uint64_t clk = (uint64_t)ti.runClocks;
+    uint32_t used = (uint32_t)((clk - *last_clk) / 1000);
+    *last_clk = clk;
+    vlog("[video]   %s '%s': prio 0x%x aff 0x%x cpu %d status 0x%x wait %d, ran %u ms of %u (%u%%), "
+         "preempt %u", what, ti.name, ti.currentPriority, ti.currentCpuAffinityMask, ti.currentCpuId, ti.status,
+         ti.waitType, used, ms, ms ? used * 100 / ms : 0, ti.threadPreemptCount);
+}
+
+/* Render thread, V.m held: one line of throughput numbers every 5 s while streaming. */
+static void stats_tick_locked(void) {
+    static uint64_t t_last;
+    static uint32_t dec0, out0, dq0, shown0, pres0, err0, noslot0, stolen0, up0;
+    static uint64_t decus0, upus0;
+    uint64_t t = now_us();
+    if (!t_last) t_last = t;
+    if (t - t_last < 5000000) return;
+    if (V.n_dec != dec0 || V.n_shown != shown0) {
+        uint32_t ms = (uint32_t)((t - t_last) / 1000);
+        uint32_t nd = V.n_dec - dec0, nu = V.n_upload - up0, ns = V.n_shown - shown0, np = V.presents - pres0;
+#define PER10(n) (unsigned)((uint64_t)(n) * 10000 / ms / 10), (unsigned)((uint64_t)(n) * 10000 / ms % 10)
+        vlog("[video] %u ms: decoded %u (%u.%u/s, avg %u us, max %u us) out %u dequeued %u shown %u (%u.%u fps) "
+             "presents %u (%u.%u/s) uploads %u (avg %u us) noslot %u stolen %u err %u",
+             ms, nd, PER10(nd), nd ? (unsigned)((V.dec_us_sum - decus0) / nd) : 0, (unsigned)V.dec_us_max,
+             V.n_out - out0, V.n_dq - dq0, ns, PER10(ns), np, PER10(np), nu,
+             nu ? (unsigned)((V.upload_us_sum - upus0) / nu) : 0,
+             V.n_drop_noslot - noslot0, V.n_stolen - stolen0, V.n_err - err0);
+#undef PER10
+        static uint64_t c_r, c_d, c_n;
+        thread_line("render", V.render_thread, &c_r, ms);
+        thread_line("decode", V.decode_thread, &c_d, ms);
+        thread_line("net rx", sl_net_rx_thread, &c_n, ms);
+        V.dec_us_max = 0;
+    }
+    t_last = t;
+    dec0 = V.n_dec; out0 = V.n_out; dq0 = V.n_dq; shown0 = V.n_shown; pres0 = V.presents; err0 = V.n_err;
+    noslot0 = V.n_drop_noslot; stolen0 = V.n_stolen; up0 = V.n_upload; decus0 = V.dec_us_sum;
+    upus0 = V.upload_us_sum;
+}
+
 bool sl_SDL_RenderPresent(SDL_Renderer *r) {
     bool ok = SDL_RenderPresent(r);
     pthread_mutex_lock(&V.m);
+    if (r && r == V.r) V.render_thread = sceKernelGetThreadId();
     V.in_frame = 0;
+    V.drawn = 0;
     V.presents++;
+    stats_tick_locked();
     /* GXM may still sample a frame for a couple of presents after it is replaced. */
     for (int i = 0; i < NSLOT; i++)
         if (V.s[i].state == S_RETIRED && V.presents - V.s[i].retired_at >= 3) V.s[i].state = S_FREE;
@@ -753,12 +848,27 @@ jobject sl_jni_getContext(jmethodID id, va_list args) { return (jobject)0x424242
 /* ----------------------------------------------------------- loader hooks */
 static bool sl_BShouldUseVideoSurface(void) { return true; }
 
+/* With a video surface, Android's player draws its UI with a CPU software
+ * renderer into a separate overlay surface (ANDROID_CreateOverlay) and copies
+ * that into an ANativeWindow. We have no such window: say "no overlay", and
+ * CStreamPlayer::Init/CreateBestRenderer fall back to a normal window renderer
+ * (VITA gxm here). The player then clears it and draws the UI over the video
+ * each frame (ClearScreen uses alpha 0 "so the surface shows through"); our
+ * SDL_RenderClear hook puts the video frame there. */
+static void *sl_ANDROID_CreateOverlay(int w, int h) {
+    vlog("[video] ANDROID_CreateOverlay(%d, %d): none, use the window renderer", w, h);
+    return NULL;
+}
+
 /* Called by main.c after libmain is loaded. Forces the surface path: the
  * texture path needs GLES2/Vulkan (SDL_GetRendererName must be "opengles2"). */
 void sl_video_patch(so_module *mod) {
     uintptr_t a = so_symbol(mod, "_Z22BShouldUseVideoSurfacev");
-    if (a) { hook_addr(a, (uintptr_t)&sl_BShouldUseVideoSurface); so_flush_caches(mod); }
-    vlog("[video] BShouldUseVideoSurface @ %p hooked", (void *)a);
+    if (a) hook_addr(a, (uintptr_t)&sl_BShouldUseVideoSurface);
+    uintptr_t o = so_symbol(mod, "_Z21ANDROID_CreateOverlayii");
+    if (o) hook_addr(o, (uintptr_t)&sl_ANDROID_CreateOverlay);
+    so_flush_caches(mod);
+    vlog("[video] BShouldUseVideoSurface @ %p, ANDROID_CreateOverlay @ %p hooked", (void *)a, (void *)o);
 }
 
 /* ----------------------------------------------------------- self-test */

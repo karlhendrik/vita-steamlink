@@ -28,6 +28,12 @@
 #include "utils/dialog.h"
 
 int _newlib_heap_size_user = 150 * 1024 * 1024;
+
+/* vita-elf-create appends ~5 KB of SCE data to the end of the text segment and
+ * fails ("segment 1 overlaps") when .text ends just below the 64 KB-aligned
+ * data segment. This pad moved it past that boundary; if the error comes back
+ * after code changes, change the size (any value that leaves >8 KB of room). */
+__attribute__((used)) static const char sl_text_pad[8192] = { 1 };
 unsigned int sceUserMainThreadStackSize = 8 * 1024 * 1024;
 
 #define SL_DIR "ux0:data/steamlink/"
