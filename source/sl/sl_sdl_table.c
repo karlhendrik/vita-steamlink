@@ -62,6 +62,7 @@ extern void SDL_GetGamepadButtonFromString(void);
 extern void SDL_GetGamepadNameForID(void);
 extern void SDL_GetGamepadTypeForID(void);
 extern void SDL_GetGamepads(void);
+extern void sl_SDL_GetGamepads(void);
 extern void SDL_GetHapticNameForID(void);
 extern void SDL_GetHaptics(void);
 extern void SDL_GetHint(void);
@@ -114,6 +115,7 @@ extern void SDL_IOFromConstMem(void);
 extern void SDL_IOFromFile(void);
 extern void SDL_InitHapticRumble(void);
 extern void SDL_InitSubSystem(void);
+extern void sl_SDL_InitSubSystem(void);
 extern void SDL_IsChromebook(void);
 extern void SDL_IsDeXMode(void);
 extern void SDL_IsTV(void);
@@ -248,10 +250,12 @@ extern void SDL_GetJoystickType(void);
 extern void SDL_GetJoystickTypeForID(void);
 extern void SDL_GetJoystickVendorForID(void);
 extern void SDL_GetJoysticks(void);
+extern void sl_SDL_GetJoysticks(void);
 extern void SDL_GetNumJoystickAxes(void);
 extern void SDL_GetNumJoystickButtons(void);
 extern void SDL_GetNumJoystickHats(void);
 extern void SDL_IsGamepad(void);
+extern void sl_SDL_IsGamepad(void);
 extern void SDL_JoystickConnected(void);
 extern void SDL_LockJoysticks(void);
 extern void SDL_OpenJoystick(void);
@@ -340,7 +344,7 @@ const so_default_dynlib sl_sdl_dynlib[] = {
   { "SDL_GetGamepadButtonFromString", (uintptr_t)&SDL_GetGamepadButtonFromString },
   { "SDL_GetGamepadNameForID", (uintptr_t)&SDL_GetGamepadNameForID },
   { "SDL_GetGamepadTypeForID", (uintptr_t)&SDL_GetGamepadTypeForID },
-  { "SDL_GetGamepads", (uintptr_t)&SDL_GetGamepads },
+  { "SDL_GetGamepads", (uintptr_t)&sl_SDL_GetGamepads },
   { "SDL_GetHapticNameForID", (uintptr_t)&SDL_GetHapticNameForID },
   { "SDL_GetHaptics", (uintptr_t)&SDL_GetHaptics },
   { "SDL_GetHint", (uintptr_t)&SDL_GetHint },
@@ -391,7 +395,7 @@ const so_default_dynlib sl_sdl_dynlib[] = {
   { "SDL_IOFromConstMem", (uintptr_t)&SDL_IOFromConstMem },
   { "SDL_IOFromFile", (uintptr_t)&SDL_IOFromFile },
   { "SDL_InitHapticRumble", (uintptr_t)&SDL_InitHapticRumble },
-  { "SDL_InitSubSystem", (uintptr_t)&SDL_InitSubSystem },
+  { "SDL_InitSubSystem", (uintptr_t)&sl_SDL_InitSubSystem },
   { "SDL_IsChromebook", (uintptr_t)&SDL_IsChromebook },
   { "SDL_IsDeXMode", (uintptr_t)&SDL_IsDeXMode },
   { "SDL_IsTV", (uintptr_t)&SDL_IsTV },
@@ -525,11 +529,11 @@ const so_default_dynlib sl_sdl_dynlib[] = {
   { "SDL_GetJoystickType", (uintptr_t)&SDL_GetJoystickType },
   { "SDL_GetJoystickTypeForID", (uintptr_t)&SDL_GetJoystickTypeForID },
   { "SDL_GetJoystickVendorForID", (uintptr_t)&SDL_GetJoystickVendorForID },
-  { "SDL_GetJoysticks", (uintptr_t)&SDL_GetJoysticks },
+  { "SDL_GetJoysticks", (uintptr_t)&sl_SDL_GetJoysticks },
   { "SDL_GetNumJoystickAxes", (uintptr_t)&SDL_GetNumJoystickAxes },
   { "SDL_GetNumJoystickButtons", (uintptr_t)&SDL_GetNumJoystickButtons },
   { "SDL_GetNumJoystickHats", (uintptr_t)&SDL_GetNumJoystickHats },
-  { "SDL_IsGamepad", (uintptr_t)&SDL_IsGamepad },
+  { "SDL_IsGamepad", (uintptr_t)&sl_SDL_IsGamepad },
   { "SDL_JoystickConnected", (uintptr_t)&SDL_JoystickConnected },
   { "SDL_LockJoysticks", (uintptr_t)&SDL_LockJoysticks },
   { "SDL_OpenJoystick", (uintptr_t)&SDL_OpenJoystick },
