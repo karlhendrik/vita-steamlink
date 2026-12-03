@@ -34,9 +34,8 @@
 #define BIONIC_CLOCK_SGI_CYCLE         10
 #define BIONIC_CLOCK_TAI               11
 
-// Microseconds from 0001-01-01 (SCE RTC tick zero) to 1970-01-01. The old value
-// (62135587294000000) was 9506 s short, so CLOCK_REALTIME ran 2 h 38 min ahead.
-#define __epoch 62135596800000000
+// 1969 years in microseconds, used to adjust SCE tick to UNIX timestamp
+#define __epoch 62135587294000000
 
 int clock_gettime_soloader(clockid_t clock_id, struct timespec * tp) {
     switch (clock_id) {
