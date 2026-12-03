@@ -103,6 +103,13 @@ int sl_socket(int domain, int type, int protocol) {
     int fd = socket(af_l2v(domain), type, protocol);
     l_debug("socket(%d,%d,%d) -> %d", domain, type, protocol, fd);
     if (fd >= 0 && nb) set_nonblock(fd, 1);
+    if (fd >= 0 && type == 2 && protocol == 17) { /* streaming UDP: stack max receive buffer */
+        int sz = 512 * 1024;
+        if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz) < 0) l_debug("SO_RCVBUF 512K failed: %d", errno);
+    } else if (fd >= 0 && type == 1) { /* control TCP: no Nagle delay */
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    }
     return fd;
 }
 
@@ -231,6 +238,10 @@ int sl_setsockopt(int fd, int level, int opt, const void *val, socklen_t len) {
         return 0;
     }
     int r = setsockopt(fd, vl, vo, val, len);
+    if (r < 0 && vl == SOL_SOCKET && (vo == SO_RCVBUF || vo == SO_SNDBUF) && len >= sizeof(int)) {
+        int sz = 512 * 1024; /* request above the stack max: clamp instead of failing */
+        if (*(const int *)val > sz) r = setsockopt(fd, vl, vo, &sz, sizeof sz);
+    }
     if (r < 0) l_debug("setsockopt(%d, lvl %d, opt %d) failed: %d", fd, level, opt, errno);
     return 0; /* the client treats most option failures as fatal; the Vita lacks some */
 }

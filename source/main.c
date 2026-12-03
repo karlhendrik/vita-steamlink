@@ -86,7 +86,7 @@ static int load_args(char **argv, int max) {
 
 static void net_init(void) {
     sceSysmoduleLoadModule(SCE_SYSMODULE_NET);
-    static char mem[1024 * 1024];
+    static char mem[8 * 1024 * 1024]; /* larger pool: fewer drops at high bitrates */
     SceNetInitParam p = { .memory = mem, .size = sizeof mem, .flags = 0 };
     int r = sceNetInit(&p);
     sl_logf("[sl] sceNetInit 0x%08x, NetCtl 0x%08x\n", r, sceNetCtlInit());
