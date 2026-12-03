@@ -29,6 +29,8 @@
  *
  * Self-test: args.txt line "--sl-video-test" plus ux0:data/steamlink/test.h264
  * runs this decoder on that file instead of SDL_main and logs timings.
+ * "--sl-stall-sampler" samples the decode thread (status, wait object, crumb)
+ * during DecodeFrame calls longer than 20 ms; the 5 s [stall] lines show it.
  */
 #include <stdint.h>
 #include <stdlib.h>
@@ -96,6 +98,7 @@ typedef struct {
     int cs;            /* SDL colorspace the picture wants */
     uint8_t *data;     /* where the decoder wrote it: pix[i] (texture) or copy[i] */
     int in_tex;        /* data is the slot texture's own memory (zero copy) */
+    uint64_t t_in, t_dec; /* queueInputBuffer entry / decode done (latency stats) */
 } slot_t;
 
 typedef struct AMediaCodec {
@@ -156,6 +159,11 @@ static struct {
     uint64_t upload_us_sum;
     uint64_t dec_us_sum, dec_us_max, last_dec_us;
     int logged_pics;
+    /* latency of shown frames: queueInputBuffer -> decoded -> drawn -> present returned */
+    uint64_t pend_in, pend_dec, pend_draw;   /* frame drawn in the current render frame */
+    uint32_t lat_n, lat_dec_max, lat_wait_max, lat_pres_max, lat_tot_max;
+    uint64_t lat_dec, lat_wait, lat_pres, lat_tot;
+    uint32_t lag_n, lag_sum, lag_max;        /* decoder output lag: AUs in - picture's AU */
 } V = { .m = PTHREAD_MUTEX_INITIALIZER, .shown = -1, .frame_uid = -1, .scratch_uid = -1, .copy_uid = -1 };
 
 static int force_rgba, force_copy;
@@ -443,6 +451,7 @@ int sl_AMediaCodec_queueInputBuffer(AMediaCodec *c, size_t idx, off_t offset, si
     if (!c->started || !V.dec_open || V.owner != c) return -10000;
     if (size == 0 || offset < 0 || (size_t)offset + size > IN_CAP) return 0;
     V.decode_thread = sceKernelGetThreadId();
+    uint64_t t_in = now_us();
 
     pthread_mutex_lock(&V.m);
     /* Pick an output: a free slot, else steal the oldest undequeued frame. */
@@ -519,6 +528,8 @@ int sl_AMediaCodec_queueInputBuffer(AMediaCodec *c, size_t idx, off_t offset, si
     uint64_t out_pts = time;
     if (n == 1) {
         uint32_t oseq = pic.info.pts.lower;
+        uint32_t lag = seq - oseq;
+        if (lag < 64) { V.lag_n++; V.lag_sum += lag; if (lag > V.lag_max) V.lag_max = lag; }
         int k = -1;
         for (int i = 0; i < V.fifo_n; i++) if (V.fifo[i].seq == oseq) { k = i; break; }
         if (k < 0 && V.fifo_n) k = 0;
@@ -536,6 +547,8 @@ int sl_AMediaCodec_queueInputBuffer(AMediaCodec *c, size_t idx, off_t offset, si
             s->state = S_READY;
             s->pts = out_pts;
             s->seq = ++V.out_seq;
+            s->t_in = t_in;
+            s->t_dec = now_us();
             int w = pic.frame.horizontalSize ? (int)pic.frame.horizontalSize : c->cfg_w;
             int h = pic.frame.verticalSize ? (int)pic.frame.verticalSize : c->cfg_h;
             int cl = pic.frame.frameCropLeftOffset, cr = pic.frame.frameCropRightOffset;
@@ -706,6 +719,7 @@ static void video_draw_now(SDL_Renderer *r) {
             V.s[best].state = S_SHOWN;
             V.shown = best;
             V.n_shown++;
+            V.pend_in = V.s[best].t_in; V.pend_dec = V.s[best].t_dec; V.pend_draw = now_us();
             V.reupload = 0;
             if (!V.s[best].in_tex) upload = best;
         } else if (V.reupload && V.shown >= 0 && V.s[V.shown].state == S_SHOWN) {
@@ -799,7 +813,79 @@ static struct {
     /* the player's half of FinalDecode (IStreamPlayer vtable 0x20) */
     uint64_t t_decf;
     uint32_t max_decf;
+    /* stall diagnostics */
+    uint64_t t_key, t_flush;
+    uint32_t max_key, max_flush, n_flush;
+    volatile uint64_t decf_t0;      /* start of the DecodeFrame in progress, 0 if none */
+    struct { uint32_t dt, key, id, logs, log_us, pf_us, flush_us, marks; } longc[4];
+    int n_long;
 } P;
+typedef void (*flush_fn)(void *);
+static flush_fn pipe_flush;
+struct sl_acc { uint32_t n, max_us; uint64_t us; };
+extern struct sl_acc sl_acc_log, sl_acc_printf_all, sl_acc_printf_dec;
+extern volatile int sl_crumb;
+
+/* Sampler: while a DecodeFrame call runs > 20 ms, look at the decode thread
+ * every 2 ms (status, wait type/object, and our crumb) to see where it blocks. */
+#define NSAMP 12
+static struct { uint32_t status, wtype, crumb, cpu, n; SceUID wid; } samp[NSAMP];
+static uint32_t samp_total, samp_lost;
+static SceKernelLwMutexWork samp_mtx;
+static int sampler_thread(SceSize a, void *p) {
+    for (;;) {
+        sceKernelDelayThread(2000);
+        uint64_t t0 = P.decf_t0;
+        if (!t0 || now_us() - t0 < 20000 || !P.decf_thr) continue;
+        SceKernelThreadInfo ti = { .size = sizeof ti };
+        int crumb = sl_crumb;
+        if (sceKernelGetThreadInfo(P.decf_thr, &ti) < 0) continue;
+        uint32_t cpu = (uint32_t)ti.currentCpuId & 0xff;
+        sceKernelLockLwMutex(&samp_mtx, 1, NULL);
+        samp_total++;
+        int k = -1;
+        for (int i = 0; i < NSAMP; i++)
+            if (samp[i].n && samp[i].status == ti.status && samp[i].wtype == ti.waitType && samp[i].wid == ti.waitId &&
+                samp[i].crumb == (uint32_t)crumb && (ti.status != 1 || samp[i].cpu == cpu)) { k = i; break; }
+        if (k < 0) for (int i = 0; i < NSAMP; i++) if (!samp[i].n) { k = i; break; }
+        if (k >= 0) {
+            samp[k].status = ti.status; samp[k].wtype = ti.waitType; samp[k].wid = ti.waitId;
+            samp[k].crumb = crumb; samp[k].cpu = cpu; samp[k].n++;
+        } else samp_lost++;
+        sceKernelUnlockLwMutex(&samp_mtx, 1);
+    }
+    return 0;
+}
+static void samp_name(SceUID id, char *out, int n) {
+    out[0] = 0;
+    if (id <= 0) return;
+    SceKernelSemaInfo si = { .size = sizeof si };
+    if (sceKernelGetSemaInfo(id, &si) >= 0) { sceClibSnprintf(out, n, "sema '%s' count %d", si.name, si.currentCount); return; }
+    SceKernelMutexInfo mi = { .size = sizeof mi };
+    if (sceKernelGetMutexInfo(id, &mi) >= 0) { sceClibSnprintf(out, n, "mutex '%s'", mi.name); return; }
+    SceKernelEventFlagInfo ei = { .size = sizeof ei };
+    if (sceKernelGetEventFlagInfo(id, &ei) >= 0) { sceClibSnprintf(out, n, "evflag '%s'", ei.name); return; }
+    sceClibSnprintf(out, n, "?");
+}
+static void samp_line(void) {
+    sceKernelLockLwMutex(&samp_mtx, 1, NULL);
+    typeof(samp) c;
+    memcpy(c, samp, sizeof c);
+    uint32_t tot = samp_total, lost = samp_lost;
+    memset(samp, 0, sizeof samp);
+    samp_total = samp_lost = 0;
+    sceKernelUnlockLwMutex(&samp_mtx, 1);
+    if (!tot) return;
+    vlog("[stall] %u samples of the decode thread inside DecodeFrame > 20 ms (%u unclassified) "
+         "[crumb 0 libmain 1 Log 2 printf 5 cond_wait 6 cond_timedwait 7 mutex 8 sem_wait 9 flush]", tot, lost);
+    for (int i = 0; i < NSAMP; i++) {
+        if (!c[i].n) continue;
+        char nm[96];
+        samp_name(c[i].wid, nm, sizeof nm);
+        vlog("[stall]   %u x status 0x%x cpu %d wait type %u id 0x%x %s, crumb %u", c[i].n, c[i].status,
+             c[i].cpu == 0xff ? -1 : (int)c[i].cpu, c[i].wtype, c[i].wid, nm, c[i].crumb);
+    }
+}
 static inline uint32_t rd32(const void *o, int off) { return *(const volatile uint32_t *)((const char *)o + off); }
 static inline uint8_t rd8(const void *o, int off) { return *(const volatile uint8_t *)((const char *)o + off); }
 
@@ -848,11 +934,38 @@ static void sl_pipe_DecodeFrame(void *self, void *frame) {
         if (d[2] & 0x10) P.decf_key++;
         else if (seq != (uint16_t)rd32(self, 0xe0)) P.decf_gap++;
     }
+    int key = d && (d[2] & 0x10);
+    uint32_t log_n0 = sl_acc_log.n;
+    uint64_t log_us0 = sl_acc_log.us, pf_us0 = sl_acc_printf_dec.us, fl_us0 = P.t_flush;
+    uint16_t e2_0 = (uint16_t)(rd32(self, 0xe0) >> 16);
     uint64_t t0 = now_us();
+    P.decf_t0 = t0;
     pipe_decf(self, frame);
+    P.decf_t0 = 0;
     uint32_t dt = (uint32_t)(now_us() - t0);
     P.t_decf += dt;
     if (dt > P.max_decf) P.max_decf = dt;
+    if (key) { P.t_key += dt; if (dt > P.max_key) P.max_key = dt; }
+    if (dt > 30000 && P.n_long < 4) {
+        int i = P.n_long++;
+        P.longc[i].dt = dt; P.longc[i].key = key; P.longc[i].id = d ? (d[0] | d[1] << 8) : 0;
+        P.longc[i].logs = sl_acc_log.n - log_n0;
+        P.longc[i].log_us = (uint32_t)(sl_acc_log.us - log_us0);
+        P.longc[i].pf_us = (uint32_t)(sl_acc_printf_dec.us - pf_us0);
+        P.longc[i].flush_us = (uint32_t)(P.t_flush - fl_us0);
+        P.longc[i].marks = (uint16_t)((uint16_t)(rd32(self, 0xe0) >> 16) - e2_0);
+    }
+}
+
+static void sl_pipe_FlushPendingData(void *self) {
+    int prev = sl_crumb;
+    sl_crumb = 9;
+    uint64_t t0 = now_us();
+    pipe_flush(self);
+    uint32_t dt = (uint32_t)(now_us() - t0);
+    sl_crumb = prev;
+    P.t_flush += dt; P.n_flush++;
+    if (dt > P.max_flush) P.max_flush = dt;
 }
 
 static void sl_pipe_FinalDecode(void *self, void *vf) {
@@ -875,6 +988,9 @@ static void pipe_patch(so_module *mod) {
     slots[0x10 / 4] = (uintptr_t)&sl_pipe_OnThink;
     slots[0x24 / 4] = (uintptr_t)&sl_pipe_DecodeFrame;
     slots[0x38 / 4] = (uintptr_t)&sl_pipe_FinalDecode;
+    pipe_flush = (flush_fn)slots[0x3c / 4];
+    slots[0x3c / 4] = (uintptr_t)&sl_pipe_FlushPendingData;
+    sceKernelCreateLwMutex(&samp_mtx, "sl_samp", 0, 0, NULL);
     vlog("[pipe] vtable %p: OnThink %p DecodeFrame %p FinalDecode %p wrapped, GetFrameData %p", (void *)vt,
          (void *)pipe_think, (void *)pipe_decf, (void *)pipe_final, (void *)pipe_frame_data);
 }
@@ -910,6 +1026,24 @@ static void pipe_line(void) {
          P.e0e2 >> 16, P.d345 & 0xff, (P.d345 >> 8) & 0xff, P.d345 >> 16, P.x164, P.x40, P.x48, P.h0 & 0xffff,
          P.h0 >> 16, P.h4, P.h8, P.hc, P.h10, n_dqin_fail, sl_mono_conds);
     t0 = P.think; t1 = P.think_1ms; ti = P.think_inf; d0 = P.decf; dk = P.decf_key; dg = P.decf_gap; f0 = P.final;
+    static uint64_t tk0, tfl0;
+    static uint32_t nfl0;
+    static struct sl_acc lg0, pa0, pd0;
+    vlog("[stall] keyframe DecodeFrames %u ms (max %u us); FlushPendingData %u calls %u ms (max %u us); "
+         "Log on decode thread %u calls %u ms (max %u us); printf decode thread %u calls %u ms (max %u us), "
+         "other threads %u calls %u ms (max %u us)", (unsigned)((P.t_key - tk0) / 1000), P.max_key, P.n_flush - nfl0,
+         (unsigned)((P.t_flush - tfl0) / 1000), P.max_flush, sl_acc_log.n - lg0.n, (unsigned)((sl_acc_log.us - lg0.us) / 1000),
+         sl_acc_log.max_us, sl_acc_printf_dec.n - pd0.n, (unsigned)((sl_acc_printf_dec.us - pd0.us) / 1000),
+         sl_acc_printf_dec.max_us, sl_acc_printf_all.n - pa0.n, (unsigned)((sl_acc_printf_all.us - pa0.us) / 1000),
+         sl_acc_printf_all.max_us);
+    tk0 = P.t_key; tfl0 = P.t_flush; nfl0 = P.n_flush; lg0 = sl_acc_log; pa0 = sl_acc_printf_all; pd0 = sl_acc_printf_dec;
+    P.max_key = P.max_flush = 0; sl_acc_log.max_us = sl_acc_printf_all.max_us = sl_acc_printf_dec.max_us = 0;
+    for (int i = 0; i < P.n_long; i++)
+        vlog("[stall] long DecodeFrame %u us: frame %u%s, %u frames marked, Log %u calls %u us, printf %u us, flush %u us",
+             P.longc[i].dt, P.longc[i].id, P.longc[i].key ? " (key)" : "", P.longc[i].marks, P.longc[i].logs,
+             P.longc[i].log_us, P.longc[i].pf_us, P.longc[i].flush_us);
+    P.n_long = 0;
+    samp_line();
 }
 
 /* Render thread, V.m held: one line of throughput numbers every 5 s while streaming. */
@@ -932,6 +1066,19 @@ static void stats_tick_locked(void) {
              V.n_drop_noslot - noslot0, V.n_stolen - stolen0, V.n_err - err0);
 #undef PER10
         static uint64_t c_r, c_d, c_n;
+        if (V.lat_n) {
+            uint32_t n = V.lat_n;
+            vlog("[latency] %u shown frames: queue->decoded avg %u us (max %u), decoded->drawn avg %u us (max %u), "
+                 "drawn->present returned avg %u us (max %u), total avg %u us (max %u)", n,
+                 (unsigned)(V.lat_dec / n), V.lat_dec_max, (unsigned)(V.lat_wait / n), V.lat_wait_max,
+                 (unsigned)(V.lat_pres / n), V.lat_pres_max, (unsigned)(V.lat_tot / n), V.lat_tot_max);
+            if (V.lag_n)
+                vlog("[latency] decoder output lag: avg %u.%02u AUs, max %u (%u pictures)", V.lag_sum / V.lag_n,
+                     V.lag_sum * 100 / V.lag_n % 100, V.lag_max, V.lag_n);
+            V.lag_n = V.lag_sum = V.lag_max = 0;
+            V.lat_n = 0; V.lat_dec = V.lat_wait = V.lat_pres = V.lat_tot = 0;
+            V.lat_dec_max = V.lat_wait_max = V.lat_pres_max = V.lat_tot_max = 0;
+        }
         thread_line("render", V.render_thread, &c_r, ms);
         thread_line("decode", V.decode_thread, &c_d, ms);
         thread_line("net rx", sl_net_rx_thread, &c_n, ms);
@@ -946,7 +1093,18 @@ static void stats_tick_locked(void) {
 
 bool sl_SDL_RenderPresent(SDL_Renderer *r) {
     bool ok = SDL_RenderPresent(r);
+    uint64_t t_pres = now_us();
     pthread_mutex_lock(&V.m);
+    if (V.pend_in && V.pend_draw) {
+        uint32_t dec = (uint32_t)(V.pend_dec - V.pend_in), wait = (uint32_t)(V.pend_draw - V.pend_dec);
+        uint32_t pres = (uint32_t)(t_pres - V.pend_draw), tot = (uint32_t)(t_pres - V.pend_in);
+        V.lat_n++; V.lat_dec += dec; V.lat_wait += wait; V.lat_pres += pres; V.lat_tot += tot;
+        if (dec > V.lat_dec_max) V.lat_dec_max = dec;
+        if (wait > V.lat_wait_max) V.lat_wait_max = wait;
+        if (pres > V.lat_pres_max) V.lat_pres_max = pres;
+        if (tot > V.lat_tot_max) V.lat_tot_max = tot;
+    }
+    V.pend_in = V.pend_draw = 0;
     if (r && r == V.r) V.render_thread = sceKernelGetThreadId();
     V.in_frame = 0;
     V.drawn = 0;
@@ -1260,6 +1418,11 @@ int sl_video_args(int argc, char **argv) {
         if (!strcmp(argv[i], "--sl-video-test")) test = true;
         else if (!strcmp(argv[i], "--sl-video-rgba")) force_rgba = 1;
         else if (!strcmp(argv[i], "--sl-video-copy")) force_copy = 1;
+        else if (!strcmp(argv[i], "--sl-stall-sampler")) {
+            /* debug: sample the decode thread every 2 ms during long DecodeFrame calls */
+            SceUID st = sceKernelCreateThread("sl_stall_sampler", sampler_thread, 64, 0x2000, 0, 0, NULL);
+            if (st >= 0) sceKernelStartThread(st, 0, NULL);
+        }
         else { argv[o++] = argv[i]; continue; }
         vlog("[video] option %s", argv[i]);
     }
