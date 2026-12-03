@@ -186,6 +186,33 @@ int sl_pthread_cond_destroy(void *cond) { return pthread_cond_destroy_soloader(c
 /* Timed-wait stats for one watched thread (sl_video sets sl_tw_thread to the decode thread). */
 SceUID sl_tw_thread;
 struct sl_tw_stats { uint32_t n, n_mono, n_timeout, max_us; uint64_t req_us, act_us; } sl_tw;
+/* Stall diagnostics: what the decode thread is doing right now (a sampler reads it). */
+volatile int sl_crumb;
+struct sl_acc { uint32_t n, max_us; uint64_t us; };
+struct sl_acc sl_acc_log;   /* libmain Log() -> SDL_LogMessageV on the decode thread */
+static inline void acc_add(struct sl_acc *a, uint32_t us) { a->n++; a->us += us; if (us > a->max_us) a->max_us = us; }
+/* libmain's Log() ends in SDL_LogMessageV. SDL's version takes its log locks
+ * (SDL mutexes); on the decode thread each call blocked ~13 ms there, and a
+ * keyframe after a stall logs one "Marking frame N complete" line per skipped
+ * frame, so DecodeFrame stalled for (frames behind) x 13 ms, which put the
+ * stream further behind: the start-of-stream stall cascade. Format here and go
+ * straight to our output callback (which has its own short lock) instead. */
+void sl_sdl_log_cb(void *ud, int category, int priority, const char *msg);
+void sl_SDL_LogMessageV(int category, int priority, const char *fmt, va_list ap) {
+    int dec = sl_tw_thread && sceKernelGetThreadId() == sl_tw_thread;
+    int prev = sl_crumb;
+    if (dec) sl_crumb = 1;
+    SceUInt64 t0 = sceKernelGetProcessTimeWide();
+    char b[1024];
+    vsnprintf(b, sizeof b, fmt ? fmt : "", ap);
+    size_t n = strlen(b);
+    while (n && (b[n - 1] == '\n' || b[n - 1] == '\r')) b[--n] = 0;  /* SDL strips it too */
+    sl_sdl_log_cb(NULL, category, priority, b);
+    if (dec) {
+        acc_add(&sl_acc_log, (uint32_t)(sceKernelGetProcessTimeWide() - t0));
+        sl_crumb = prev;
+    }
+}
 static int cond_timedwait_conv(void *cond, void *mutex, struct timespec *abs);
 int sl_pthread_cond_timedwait(void *cond, void *mutex, struct timespec *abs) {
     if (!sl_tw_thread || sceKernelGetThreadId() != sl_tw_thread || !abs) return cond_timedwait_conv(cond, mutex, abs);
@@ -194,7 +221,10 @@ int sl_pthread_cond_timedwait(void *cond, void *mutex, struct timespec *abs) {
     clock_gettime_soloader(mono ? 1 : 0, &now);
     long long req = (abs->tv_sec - now.tv_sec) * 1000000LL + (abs->tv_nsec - now.tv_nsec) / 1000;
     SceUInt64 t0 = sceKernelGetProcessTimeWide();
+    int prev = sl_crumb;
+    sl_crumb = 6;
     int r = cond_timedwait_conv(cond, mutex, abs);
+    sl_crumb = prev;
     uint32_t us = (uint32_t)(sceKernelGetProcessTimeWide() - t0);
     sl_tw.n++;
     if (mono) sl_tw.n_mono++;
@@ -237,7 +267,19 @@ void sl_abort(void) { sl_logf("[sl] abort() from %p\n", __builtin_return_address
 /* SDL log output -> log.txt */
 /* libmain logs one "Marking frame N complete with status ..." line per frame it
  * gives up on (hundreds per keyframe reset); fold runs of them into one line. */
+static SceKernelLwMutexWork log_cb_mtx;
+static volatile int log_cb_mtx_ok;
+static void log_cb_locked(int category, int priority, const char *msg);
 void sl_sdl_log_cb(void *ud, int category, int priority, const char *msg) {
+    if (!log_cb_mtx_ok) {   /* first call comes from the main thread before any streaming threads */
+        sceKernelCreateLwMutex(&log_cb_mtx, "sl_logcb", 0, 0, NULL);
+        log_cb_mtx_ok = 1;
+    }
+    sceKernelLockLwMutex(&log_cb_mtx, 1, NULL);
+    log_cb_locked(category, priority, msg);
+    sceKernelUnlockLwMutex(&log_cb_mtx, 1);
+}
+static void log_cb_locked(int category, int priority, const char *msg) {
     static unsigned marked, first, last;
     static char status[48];
     unsigned id;

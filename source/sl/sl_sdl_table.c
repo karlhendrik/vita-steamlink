@@ -123,7 +123,7 @@ extern void SDL_IsTablet(void);
 extern void SDL_LoadBMP_IO(void);
 extern void SDL_LoadWAV_IO(void);
 extern void SDL_LogError(void);
-extern void SDL_LogMessageV(void);
+extern void sl_SDL_LogMessageV(void);
 extern void SDL_MapSurfaceRGBA(void);
 extern void SDL_OpenAudioDeviceStream(void);
 extern void SDL_OpenGamepad(void);
@@ -403,7 +403,7 @@ const so_default_dynlib sl_sdl_dynlib[] = {
   { "SDL_LoadBMP_IO", (uintptr_t)&SDL_LoadBMP_IO },
   { "SDL_LoadWAV_IO", (uintptr_t)&SDL_LoadWAV_IO },
   { "SDL_LogError", (uintptr_t)&SDL_LogError },
-  { "SDL_LogMessageV", (uintptr_t)&SDL_LogMessageV },
+  { "SDL_LogMessageV", (uintptr_t)&sl_SDL_LogMessageV },
   { "SDL_MapSurfaceRGBA", (uintptr_t)&SDL_MapSurfaceRGBA },
   { "SDL_OpenAudioDeviceStream", (uintptr_t)&SDL_OpenAudioDeviceStream },
   { "SDL_OpenGamepad", (uintptr_t)&SDL_OpenGamepad },

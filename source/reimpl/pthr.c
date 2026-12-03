@@ -244,6 +244,7 @@ int pthread_mutex_destroy_soloader(pthread_mutex_t_bionic *mutex)
 
 /* Diagnostics: time one watched thread spends blocked in pthread_mutex_lock. */
 SceUID pthr_watch_thread;
+extern volatile int sl_crumb;
 uint64_t pthr_watch_lock_us;
 uint32_t pthr_watch_lock_max, pthr_watch_lock_slow;
 
@@ -255,7 +256,10 @@ int pthread_mutex_lock_soloader(pthread_mutex_t_bionic *mutex)
     if (!pthr_watch_thread || sceKernelGetThreadId() != pthr_watch_thread) return pthread_mutex_lock(m);
     if (pthread_mutex_trylock(m) == 0) return 0;
     SceUInt64 t0 = sceKernelGetProcessTimeWide();
+    int prev = sl_crumb;
+    sl_crumb = 7;
     int r = pthread_mutex_lock(m);
+    sl_crumb = prev;
     uint32_t us = (uint32_t)(sceKernelGetProcessTimeWide() - t0);
     pthr_watch_lock_us += us;
     pthr_watch_lock_slow++;
@@ -355,7 +359,12 @@ int pthread_cond_wait_soloader(pthread_cond_t_bionic *cond, pthread_mutex_t_bion
     pthread_cond_t *c = pthr_real_cond(cond);
     pthread_mutex_t *m = pthr_real_mutex(mutex);
     if (!c || !m) return ENOMEM;
-    return pthread_cond_wait(c, m);
+    if (!pthr_watch_thread || sceKernelGetThreadId() != pthr_watch_thread) return pthread_cond_wait(c, m);
+    int prev = sl_crumb;
+    sl_crumb = 5;
+    int r = pthread_cond_wait(c, m);
+    sl_crumb = prev;
+    return r;
 }
 
 int pthread_cond_broadcast_soloader(pthread_cond_t_bionic *cond)
@@ -506,7 +515,11 @@ int sem_trywait_soloader (int * uid) {
 }
 
 int sem_wait_soloader (int * uid) {
-    if (sceKernelWaitSema(*uid, 1, NULL) < 0)
+    int prev = sl_crumb;
+    if (pthr_watch_thread && sceKernelGetThreadId() == pthr_watch_thread) sl_crumb = 8;
+    int r = sceKernelWaitSema(*uid, 1, NULL);
+    sl_crumb = prev;
+    if (r < 0)
         return -1;
     return 0;
 }

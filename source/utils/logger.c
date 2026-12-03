@@ -9,6 +9,7 @@
 
 #include <psp2/kernel/clib.h>
 #include <psp2/kernel/threadmgr.h>
+#include <psp2/kernel/processmgr.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
 
@@ -120,12 +121,29 @@ void sl_log_flush(void) {
     if (atomic_load(&sl_lb_state) == 2) sl_log_write_out();
 }
 
+/* Stall diagnostics: time sceClibPrintf takes (all threads / the decode thread). */
+extern SceUID sl_tw_thread;
+extern volatile int sl_crumb;
+struct sl_acc { unsigned n, max_us; unsigned long long us; };
+struct sl_acc sl_acc_printf_all, sl_acc_printf_dec;
+static void sl_printf_timed(const char *b) {
+    int dec = sl_tw_thread && sceKernelGetThreadId() == sl_tw_thread;
+    int prev = sl_crumb;
+    if (dec) sl_crumb = 2;
+    unsigned long long t0 = sceKernelGetProcessTimeWide();
+    sceClibPrintf("%s", b);
+    unsigned us = (unsigned)(sceKernelGetProcessTimeWide() - t0);
+    struct sl_acc *a = dec ? &sl_acc_printf_dec : &sl_acc_printf_all;
+    a->n++; a->us += us; if (us > a->max_us) a->max_us = us;
+    if (dec) sl_crumb = prev;
+}
+
 void sl_logf(const char *fmt, ...) {
     char b[1024];
     va_list ap; va_start(ap, fmt);
     sceClibVsnprintf(b, sizeof b, fmt, ap);
     va_end(ap);
-    sceClibPrintf("%s", b);
+    sl_printf_timed(b);
     sl_log_file(b);
 }
 
