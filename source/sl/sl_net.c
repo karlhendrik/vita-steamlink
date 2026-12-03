@@ -155,8 +155,32 @@ ssize_t sl_sendto(int fd, const void *buf, size_t n, int flags, const void *addr
 ssize_t sl_send(int fd, const void *buf, size_t n, int flags) {
     return send(fd, buf, n, msg_l2v(flags));
 }
+/* Receive-side counters, one log line per 5 s while data flows. */
+#include <psp2/kernel/processmgr.h>
+static struct { uint32_t pkts, bytes, again, polls, poll_ms_max; uint64_t t0, last_rx, gap_max, poll_us; } rx;
+#include <psp2/kernel/threadmgr.h>
+SceUID sl_net_rx_thread;
+static void rx_note(ssize_t r) {
+    uint64_t t = sceKernelGetProcessTimeWide();
+    if (r > 0) {
+        if (r > 200) sl_net_rx_thread = sceKernelGetThreadId();
+        if (rx.last_rx && t - rx.last_rx > rx.gap_max) rx.gap_max = t - rx.last_rx;
+        rx.last_rx = t;
+        rx.pkts++; rx.bytes += r;
+    } else if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) rx.again++;
+    if (!rx.t0) rx.t0 = t;
+    if (t - rx.t0 >= 5000000) {
+        uint32_t ms = (uint32_t)((t - rx.t0) / 1000);
+        if (rx.pkts > 50)
+            sl_logf("[net] %u ms: %u packets (%u/s), %u kbit/s, %u EAGAIN, longest gap %u ms; epoll_wait %u calls, "
+                    "%u ms total\n", ms, rx.pkts, rx.pkts * 1000 / ms, (unsigned)((uint64_t)rx.bytes * 8 / ms),
+                    rx.again, (unsigned)(rx.gap_max / 1000), rx.polls, (unsigned)(rx.poll_us / 1000));
+        rx.pkts = rx.bytes = rx.again = rx.polls = 0; rx.gap_max = 0; rx.poll_us = 0; rx.t0 = t;
+    }
+}
 ssize_t sl_recvfrom(int fd, void *buf, size_t n, int flags, void *addr, socklen_t *len) {
     ssize_t r = recvfrom(fd, buf, n, msg_l2v(flags), addr, len);
+    rx_note(r);
     if (r >= 0 && addr) sa_v2l(addr);
     return r;
 }
@@ -176,6 +200,7 @@ ssize_t sl_recvmsg(int fd, struct msghdr *m, int flags) {
     void *ctl = m->msg_control; size_t ctllen = m->msg_controllen;
     m->msg_control = NULL; m->msg_controllen = 0;
     ssize_t r = recvmsg(fd, m, msg_l2v(flags));
+    rx_note(r);
     m->msg_control = ctl; m->msg_controllen = 0; (void)ctllen;
     if (r >= 0 && m->msg_name) sa_v2l(m->msg_name);
     return r;
@@ -416,7 +441,9 @@ int sl_epoll_wait(int epfd, l_epoll_event *out, int max, int timeout) {
         if (timeout > 0) usleep(timeout * 1000);
         return 0;
     }
+    uint64_t pt = sceKernelGetProcessTimeWide();
     int r = poll(pf, n, timeout);
+    rx.polls++; rx.poll_us += sceKernelGetProcessTimeWide() - pt;
     if (r <= 0) return r;
     int k = 0;
     for (int i = 0; i < n && k < max; i++) {
