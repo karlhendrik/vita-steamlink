@@ -46,6 +46,7 @@ static SceKernelLwMutexWork sl_lb_mtx;  /* guards the buffers */
 static SceKernelLwMutexWork sl_lb_wmtx; /* serializes file writes */
 static atomic_int sl_lb_state;          /* 0 none, 1 initializing, 2 ready */
 static SceUID sl_log_fd = -1;
+static int sl_lb_nothread;               /* writer thread failed: write inline */
 
 static void sl_log_write_out(void) {
     sceKernelLockLwMutex(&sl_lb_wmtx, 1, NULL);
@@ -89,8 +90,11 @@ static int sl_log_init(void) {
         sceKernelCreateLwMutex(&sl_lb_mtx, "log_buf", 0, 0, NULL);
         sceKernelCreateLwMutex(&sl_lb_wmtx, "log_write", 0, 0, NULL);
         atomic_store(&sl_lb_state, 2);
-        SceUID t = sceKernelCreateThread("log_writer", sl_log_thread, 0x10000100 + 40, 0x4000, 0, 0, NULL);
-        if (t >= 0) sceKernelStartThread(t, 0, NULL);
+        /* 191 is the lowest user priority; 0x10000100 + 40 (= 200) is out of
+         * range and made the create fail silently, so nothing was ever written. */
+        SceUID t = sceKernelCreateThread("log_writer", sl_log_thread, 191, 0x4000, 0, 0, NULL);
+        if (t >= 0) t = sceKernelStartThread(t, 0, NULL);
+        if (t < 0) sl_lb_nothread = 1;
         return 1;
     }
     while (atomic_load(&sl_lb_state) != 2) sceKernelDelayThread(100);
@@ -108,6 +112,7 @@ void sl_log_file(const char *line) {
         sl_lb_dropped++;
     }
     sceKernelUnlockLwMutex(&sl_lb_mtx, 1);
+    if (sl_lb_nothread) sl_log_write_out();
 }
 
 /* Write everything buffered so far (call before exiting). */
