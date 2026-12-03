@@ -48,6 +48,21 @@ extern void SDL_SetMainReady(void); /* SDL_main.h would redefine main */
 
 extern so_module so_mod;  /* libmain, loaded by main.c */
 
+/* sl_logf formats into one static buffer, so lines from several threads
+ * clobber each other; this one formats on the caller's stack and hands the
+ * finished line to the file in a single write. Used for everything here
+ * because the input thread and libmain's HID thread log too. */
+#include <stdarg.h>
+#include <psp2/kernel/clib.h>
+__attribute__((format(printf, 1, 2))) static void ilog(const char *fmt, ...) {
+    char b[512];
+    va_list ap; va_start(ap, fmt);
+    sceClibVsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    sceClibPrintf("%s", b);
+    sl_log_file(b);
+}
+
 #define SL_DIR "ux0:data/steamlink/"
 #define CONTROLS_FILE SL_DIR "controls.txt"
 
@@ -185,7 +200,7 @@ static const char default_controls[] =
 static int parse_target(const char *s) {
     for (size_t i = 0; i < SDL_arraysize(target_names); i++)
         if (strcasecmp(s, target_names[i].name) == 0) return target_names[i].t;
-    sl_logf("[input] unknown target '%s'\n", s);
+    ilog("[input] unknown target '%s'\n", s);
     return T_NONE;
 }
 
@@ -272,7 +287,7 @@ static void apply_line(char *line) {
     else if (!strcasecmp(k, "hid_period_ms")) cfg.hid_period_ms = SDL_clamp(atoi(v), 1, 8);
     else if (!strcasecmp(k, "combo")) parse_combo(v);
     else if (!strcasecmp(k, "combo_ms")) cfg.combo_ms = SDL_clamp(atoi(v), 0, 500);
-    else sl_logf("[input] unknown key '%s'\n", k);
+    else ilog("[input] unknown key '%s'\n", k);
 }
 
 static int read_file(const char *path, char *buf, int max) {
@@ -486,6 +501,8 @@ static struct {
     Uint32 age_n;
     Uint64 read_sum_us, read_max_us;     /* change detected -> HID thread Read() */
     Uint32 read_n;
+    Uint64 hid_last_us, hid_sum_us, hid_max_us; /* HID report loop period */
+    Uint32 hid_n;
     float last_hz, last_sample_hz;
 } st;
 static volatile Uint64 pending_change_us;  /* oldest change not yet Read() by libmain */
@@ -636,25 +653,28 @@ static void log_stats(Uint64 t) {
     st.last_hz = st.polls * 1e6f / w;
     st.last_sample_hz = st.ctrl_samples * 1e6f / w;
     static int windows;
-    if (st.changes || windows++ < 2)  /* the first two windows always: rates */
-        sl_logf("[input] poll %.0f Hz, sceCtrl %.0f samples/s, %u changes: sample->detect avg %llu max %llu us, "
-                "detect->libmain avg %llu max %llu us, detect->HID read avg %llu max %llu us (%u)\n",
+    if (st.changes || windows++ < 3)  /* the first windows always: rates */
+        ilog("[input] poll %.0f Hz, sceCtrl %.0f samples/s, %u changes: sample->detect avg %llu max %llu us, "
+                "detect->libmain avg %llu max %llu us, detect->HID read avg %llu max %llu us (%u); "
+                "HID loop avg %llu max %llu us\n",
                 st.last_hz, st.last_sample_hz, st.changes,
                 st.age_n ? st.age_sum_us / st.age_n : 0ULL, st.age_max_us,
-                st.push_sum_us / st.changes, st.push_max_us,
-                st.read_n ? st.read_sum_us / st.read_n : 0ULL, st.read_max_us, st.read_n);
-    Uint64 keep = st.last_ctrl_ts;
+                st.changes ? st.push_sum_us / st.changes : 0ULL, st.push_max_us,
+                st.read_n ? st.read_sum_us / st.read_n : 0ULL, st.read_max_us, st.read_n,
+                st.hid_n ? st.hid_sum_us / st.hid_n : 0ULL, st.hid_max_us);
+    Uint64 keep = st.last_ctrl_ts, hid_last = st.hid_last_us;
     float hz = st.last_hz, shz = st.last_sample_hz;
     memset(&st, 0, sizeof st);
     st.window_start_us = t;
     st.last_ctrl_ts = keep;
+    st.hid_last_us = hid_last;
     st.last_hz = hz; st.last_sample_hz = shz;
 }
 
 static void *input_thread_fn(void *arg) {
     (void)arg;
     sceKernelChangeThreadPriority(0, INPUT_THREAD_PRIORITY);
-    sl_logf("[input] input thread: %d Hz, priority %d\n", cfg.poll_hz, sceKernelGetThreadCurrentPriority());
+    ilog("[input] input thread: %d Hz, priority %d\n", cfg.poll_hz, sceKernelGetThreadCurrentPriority());
     Uint64 period = 1000000 / (Uint64)cfg.poll_hz;
     Uint64 next = now_us();
     st.window_start_us = next;
@@ -678,7 +698,7 @@ static void start_input_thread(void) {
     pthread_attr_setstacksize(&a, 128 * 1024);  /* SDL + libmain's event watch run on it */
     if (pthread_create(&input_thread, &a, input_thread_fn, NULL) != 0) {
         input_thread_run = 0;
-        sl_logf("[input] could not start the input thread\n");
+        ilog("[input] could not start the input thread\n");
     }
     pthread_attr_destroy(&a);
 }
@@ -692,11 +712,20 @@ static int hid_read_hook(void *self, unsigned char *buf, unsigned len, int timeo
         hid_read_boosted = 1;
         int before = sceKernelGetThreadCurrentPriority();
         if (cfg.hid_boost) sceKernelChangeThreadPriority(0, INPUT_THREAD_PRIORITY + 1);
-        sl_logf("[input] HID report thread 0x%x priority %d -> %d\n", sceKernelGetThreadId(), before,
+        ilog("[input] HID report thread 0x%x priority %d -> %d\n", sceKernelGetThreadId(), before,
                 sceKernelGetThreadCurrentPriority());
+        pending_change_us = 0;  /* changes from before the stream started don't count */
     }
     int r = orig_hid_read(self, buf, len, timeout);
-    if (r > 0) {
+    if (r <= 0) {  /* queue drained: end of one report-loop pass */
+        Uint64 t = now_us();
+        if (st.hid_last_us) {
+            Uint64 d = t - st.hid_last_us;
+            st.hid_sum_us += d; st.hid_n++;
+            if (d > st.hid_max_us) st.hid_max_us = d;
+        }
+        st.hid_last_us = t;
+    } else {
         Uint64 p = pending_change_us;
         if (p) {
             pending_change_us = 0;
@@ -716,17 +745,17 @@ static int hid_read_hook(void *self, unsigned char *buf, unsigned len, int timeo
 static void patch_hid_period(void) {
     if (cfg.hid_period_ms == 8) return;
     uintptr_t f = so_symbol(&so_mod, "_ZN13CStreamPlayer24RunHIDDeviceReportThreadEv");
-    if (!f) { sl_logf("[input] HID period patch: symbol not found\n"); return; }
+    if (!f) { ilog("[input] HID period patch: symbol not found\n"); return; }
     Uint16 *ins = (Uint16 *)((f & ~(uintptr_t)1) + 0x40);
     /* expect: blx UpdateHIDDeviceReports (f7xx/f000 pair) ; movs r0, #8 ; blx ThreadSleep */
     if (ins[0] != 0x2008 || (ins[1] & 0xf800) != 0xf000 || (ins[-2] & 0xf800) != 0xf000) {
-        sl_logf("[input] HID period patch: unexpected code %04x %04x, left at 8 ms\n", ins[0], ins[1]);
+        ilog("[input] HID period patch: unexpected code %04x %04x, left at 8 ms\n", ins[0], ins[1]);
         return;
     }
     Uint16 v = (Uint16)(0x2000 | cfg.hid_period_ms);
     kuKernelCpuUnrestrictedMemcpy(ins, &v, sizeof v);
     kuKernelFlushCaches(ins, sizeof v);
-    sl_logf("[input] HID report loop sleep 8 -> %d ms\n", ins[0] & 0xff);
+    ilog("[input] HID report loop sleep 8 -> %d ms\n", ins[0] & 0xff);
 }
 
 static void hook_hid_read(void) {
@@ -736,16 +765,16 @@ static void hook_hid_read(void) {
     patch_hid_period();
     uintptr_t vt = so_symbol(&so_mod, "_ZTV20CHIDDeviceSDLGamepad");
     uintptr_t rd = so_symbol(&so_mod, "_ZN20CHIDDeviceSDLGamepad4ReadEPhji");
-    if (!vt || !rd) { sl_logf("[input] HID Read hook: symbols not found\n"); return; }
+    if (!vt || !rd) { ilog("[input] HID Read hook: symbols not found\n"); return; }
     uintptr_t *slot = (uintptr_t *)vt;
     for (int i = 2; i < 16; i++)  /* 64-byte vtable: offset-to-top, typeinfo, 14 slots */
         if ((slot[i] | 1) == (rd | 1)) {
             orig_hid_read = (void *)slot[i];
             slot[i] = (uintptr_t)&hid_read_hook;
-            sl_logf("[input] HID Read hooked (vtable slot %d)\n", i - 2);
+            ilog("[input] HID Read hooked (vtable slot %d)\n", i - 2);
             return;
         }
-    sl_logf("[input] HID Read hook: slot not found\n");
+    ilog("[input] HID Read hook: slot not found\n");
 }
 
 static bool SDLCALL vpad_rumble(void *ud, Uint16 lo, Uint16 hi) {
@@ -768,7 +797,7 @@ static bool SDLCALL vpad_sensors(void *ud, bool enabled) {
     if (enabled && !motion_started) { sceMotionStartSampling(); motion_started = 1; }
     else if (!enabled && motion_started) { sceMotionStopSampling(); motion_started = 0; }
     sensors_on = enabled;
-    sl_logf("[input] sensors %s\n", enabled ? "on" : "off");
+    ilog("[input] sensors %s\n", enabled ? "on" : "off");
     return true;
 }
 
@@ -876,7 +905,7 @@ static void attach_vpad(void) {
      * take SDL's global object counter; re-attach if the two collide. */
     for (int tries = 0; tries < 8; tries++) {
         vpad_id = SDL_AttachVirtualJoystick(&d);
-        if (!vpad_id) { sl_logf("[input] AttachVirtualJoystick failed: %s\n", SDL_GetError()); return; }
+        if (!vpad_id) { ilog("[input] AttachVirtualJoystick failed: %s\n", SDL_GetError()); return; }
         int n = 0, clash = 0;
         SDL_JoystickID *ids = SDL_GetJoysticks(&n);
         for (int i = 0; ids && i < n; i++) clash += ids[i] == vpad_id;
@@ -896,10 +925,10 @@ static void attach_vpad(void) {
     SDL_SetEventFilter(input_filter, NULL);
     char guid[64];
     SDL_GUIDToString(SDL_GetJoystickGUIDForID(vpad_id), guid, sizeof guid);
-    sl_logf("[input] virtual gamepad id %u \"%s\" %04x:%04x type %d guid %s; hiding Vita joystick id %u\n",
+    ilog("[input] virtual gamepad id %u \"%s\" %04x:%04x type %d guid %s; hiding Vita joystick id %u\n",
             (unsigned)vpad_id, cfg.name, cfg.vid, cfg.pid, (int)SDL_GetGamepadTypeForID(vpad_id), guid, (unsigned)hidden_id);
     char *m = SDL_GetGamepadMappingForID(vpad_id);
-    sl_logf("[input] mapping: %s\n", m ? m : "(none)");
+    ilog("[input] mapping: %s\n", m ? m : "(none)");
     SDL_free(m);
     start_input_thread();
 }
@@ -940,31 +969,31 @@ static Uint32 qwait_n;
 
 static void run_selftest(void) {
     in_selftest = 1;
-    sl_logf("[input-test] Steam Link input self-test (20 s)\n");
-    sl_logf("[input-test] config: type %04x:%04x rear=%d rear_tl=%s rear_tr=%s rear_bl=%s rear_br=%s touchpad=%d gyro=%d combos=%d\n",
+    ilog("[input-test] Steam Link input self-test (20 s)\n");
+    ilog("[input-test] config: type %04x:%04x rear=%d rear_tl=%s rear_tr=%s rear_bl=%s rear_br=%s touchpad=%d gyro=%d combos=%d\n",
             cfg.vid, cfg.pid, cfg.rear_enabled, target_name(cfg.rear[0]), target_name(cfg.rear[1]),
             target_name(cfg.rear[2]), target_name(cfg.rear[3]), cfg.touchpad, cfg.gyro, cfg.ncombo);
     SDL_SetMainReady();
     if (!sl_SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_EVENTS))
-        sl_logf("[input-test] SDL init: %s\n", SDL_GetError());
+        ilog("[input-test] SDL init: %s\n", SDL_GetError());
 
     int n = 0;
     SDL_JoystickID *all = SDL_GetJoysticks(&n);
     for (int i = 0; all && i < n; i++) {
         char g[64];
         SDL_GUIDToString(SDL_GetJoystickGUIDForID(all[i]), g, sizeof g);
-        sl_logf("[input-test] SDL joystick id %u \"%s\" %04x:%04x virtual=%d gamepad=%d type=%d guid %s\n",
+        ilog("[input-test] SDL joystick id %u \"%s\" %04x:%04x virtual=%d gamepad=%d type=%d guid %s\n",
                 (unsigned)all[i], SDL_GetJoystickNameForID(all[i]), SDL_GetJoystickVendorForID(all[i]),
                 SDL_GetJoystickProductForID(all[i]), SDL_IsJoystickVirtual(all[i]), SDL_IsGamepad(all[i]),
                 (int)SDL_GetGamepadTypeForID(all[i]), g);
     }
     SDL_free(all);
     SDL_JoystickID *gp = sl_SDL_GetGamepads(&n);
-    sl_logf("[input-test] libmain would see %d gamepad(s)\n", n);
+    ilog("[input-test] libmain would see %d gamepad(s)\n", n);
     SDL_Gamepad *pads[4] = { 0 };
     for (int i = 0; gp && i < n && i < 4; i++) {
         pads[i] = SDL_OpenGamepad(gp[i]);
-        sl_logf("[input-test]  gamepad %u \"%s\" %s\n", (unsigned)gp[i], SDL_GetGamepadNameForID(gp[i]),
+        ilog("[input-test]  gamepad %u \"%s\" %s\n", (unsigned)gp[i], SDL_GetGamepadNameForID(gp[i]),
                 pads[i] ? "opened" : SDL_GetError());
         if (pads[i] && SDL_GamepadHasSensor(pads[i], SDL_SENSOR_GYRO)) {
             SDL_SetGamepadSensorEnabled(pads[i], SDL_SENSOR_GYRO, true);
@@ -976,7 +1005,7 @@ static void run_selftest(void) {
     SDL_Window *win = SDL_CreateWindow("input test", 960, 544, 0);
     SDL_Renderer *ren = win ? SDL_CreateRenderer(win, NULL) : NULL;
     if (ren) SDL_SetRenderScale(ren, 2.0f, 2.0f);
-    sl_logf("[input-test] window %s\n", ren ? "ok" : SDL_GetError());
+    ilog("[input-test] window %s\n", ren ? "ok" : SDL_GetError());
 
     Uint64 t0 = SDL_GetTicks(), last_sensor = 0;
     unsigned last_raw = ~0u;
@@ -993,44 +1022,44 @@ static void run_selftest(void) {
             switch (e.type) {
             case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
             case SDL_EVENT_GAMEPAD_BUTTON_UP:
-                sl_logf("[input-test] %6llu ms pad %u button %s %s\n", (unsigned long long)ms, (unsigned)e.gbutton.which,
+                ilog("[input-test] %6llu ms pad %u button %s %s\n", (unsigned long long)ms, (unsigned)e.gbutton.which,
                         SDL_GetGamepadStringForButton(e.gbutton.button), e.gbutton.down ? "down" : "up");
                 break;
             case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
                 int q = e.gaxis.value / 8192;
                 if (e.gaxis.axis < 6 && q != axis_q[e.gaxis.axis]) {
                     axis_q[e.gaxis.axis] = q;
-                    sl_logf("[input-test] %6llu ms pad %u axis %s %d\n", (unsigned long long)ms, (unsigned)e.gaxis.which,
+                    ilog("[input-test] %6llu ms pad %u axis %s %d\n", (unsigned long long)ms, (unsigned)e.gaxis.which,
                             SDL_GetGamepadStringForAxis(e.gaxis.axis), e.gaxis.value);
                 }
                 break;
             }
             case SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN:
             case SDL_EVENT_GAMEPAD_TOUCHPAD_UP:
-                sl_logf("[input-test] %6llu ms touchpad finger %d %s %.2f,%.2f\n", (unsigned long long)ms, e.gtouchpad.finger,
+                ilog("[input-test] %6llu ms touchpad finger %d %s %.2f,%.2f\n", (unsigned long long)ms, e.gtouchpad.finger,
                         e.type == SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN ? "down" : "up", e.gtouchpad.x, e.gtouchpad.y);
                 break;
             case SDL_EVENT_GAMEPAD_SENSOR_UPDATE:
                 if (ms - last_sensor >= 500) {
                     last_sensor = ms;
-                    sl_logf("[input-test] %6llu ms sensor %d %.2f %.2f %.2f\n", (unsigned long long)ms, e.gsensor.sensor,
+                    ilog("[input-test] %6llu ms sensor %d %.2f %.2f %.2f\n", (unsigned long long)ms, e.gsensor.sensor,
                             e.gsensor.data[0], e.gsensor.data[1], e.gsensor.data[2]);
                 }
                 break;
             case SDL_EVENT_FINGER_DOWN:
             case SDL_EVENT_FINGER_UP:
-                sl_logf("[input-test] %6llu ms screen touch %s (touch %llu) %.2f,%.2f\n", (unsigned long long)ms,
+                ilog("[input-test] %6llu ms screen touch %s (touch %llu) %.2f,%.2f\n", (unsigned long long)ms,
                         e.type == SDL_EVENT_FINGER_DOWN ? "down" : "up", (unsigned long long)e.tfinger.touchID,
                         e.tfinger.x, e.tfinger.y);
                 break;
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
-                sl_logf("[input-test] %6llu ms mouse down %.0f,%.0f\n", (unsigned long long)ms, e.button.x, e.button.y);
+                ilog("[input-test] %6llu ms mouse down %.0f,%.0f\n", (unsigned long long)ms, e.button.x, e.button.y);
                 break;
             case SDL_EVENT_GAMEPAD_ADDED:
             case SDL_EVENT_GAMEPAD_REMOVED:
             case SDL_EVENT_JOYSTICK_ADDED:
             case SDL_EVENT_JOYSTICK_REMOVED:
-                sl_logf("[input-test] %6llu ms device event 0x%x id %u\n", (unsigned long long)ms, e.type, (unsigned)e.jdevice.which);
+                ilog("[input-test] %6llu ms device event 0x%x id %u\n", (unsigned long long)ms, e.type, (unsigned)e.jdevice.which);
                 break;
             default:
                 break;
@@ -1038,7 +1067,7 @@ static void run_selftest(void) {
         }
         if (dbg_raw_buttons != last_raw) {
             last_raw = dbg_raw_buttons;
-            sl_logf("[input-test] raw sceCtrl buttons 0x%08x (port %d type %d)\n", last_raw, ctrl_port, ctrl_port_type);
+            ilog("[input-test] raw sceCtrl buttons 0x%08x (port %d type %d)\n", last_raw, ctrl_port, ctrl_port_type);
         }
         if (ren) {
             char line[128];
@@ -1068,10 +1097,10 @@ static void run_selftest(void) {
             SDL_Delay(5);
         }
     }
-    sl_logf("[input-test] main-thread queue wait for gamepad events (old path): avg %llu max %llu us over %u\n",
+    ilog("[input-test] main-thread queue wait for gamepad events (old path): avg %llu max %llu us over %u\n",
             qwait_n ? qwait_sum_ns / qwait_n / 1000 : 0ULL, qwait_max_ns / 1000, qwait_n);
     log_stats(now_us() + 10000000);  /* flush the input thread's numbers */
-    sl_logf("[input-test] done\n");
+    ilog("[input-test] done\n");
     sceKernelExitProcess(0);
 }
 
